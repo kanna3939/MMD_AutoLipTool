@@ -98,16 +98,9 @@ def _fstat_identity(fd: int) -> tuple[int, int, int, int]:
 
 def _decode_morph_name_field(raw_name: bytes) -> tuple[str, bytes]:
     nul_index = raw_name.find(b"\x00")
-    if nul_index != -1:
-        trailing = raw_name[nul_index:]
-        if any(byte != 0 for byte in trailing):
-            raise VmdMorphImportError(
-                "invalid_morph_name_padding",
-                "morph name field contains non-zero bytes after NUL terminator",
-            )
-        name_bytes = raw_name[:nul_index]
-    else:
-        name_bytes = raw_name
+    # MMD writes non-zero trailing padding (e.g. 0xFD) after the NUL terminator
+    # when exporting VMD files from PMD models; read up to the first NUL byte.
+    name_bytes = raw_name[:nul_index] if nul_index != -1 else raw_name
 
     if not name_bytes:
         raise VmdMorphImportError(
