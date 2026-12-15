@@ -381,6 +381,21 @@ class UiState:
     active_model_profile_display_name: Optional[str] = None
     baseline_preset_display_name: Optional[str] = None
     resolved_morph_upper_limit: float = 0.9
+    active_profile_kind: str = "none"
+    resolved_extended_profile: Any = None
+    extended_profile_snapshot: Any = None
+    extended_output_binding: Any = None
+    application_morph_upper_limit: float = 0.9
+    application_morph_upper_limit_source: str = "default"
+    save_blocked: bool = False
+    save_blocked_reason: Optional[str] = None
+    ini_status: str = "ok"
+    ini_raw_bytes_sha256: Optional[str] = None
+    preserved_raw_profile_id: Optional[str] = None
+    preserved_raw_baseline_preset_id: Optional[str] = None
+    can_persist_unrelated_settings: bool = True
+    profile_draft_active: bool = False
+    logical_vowel_limit_violations: tuple[str, ...] = ()
     output_edit_history_state: Optional[OutputEditHistoryState] = None
     adjustment_history_state: Optional[AdjustmentHistoryState] = None
     output_edit_draft_baseline: OutputEditDraftBaseline | None = None
@@ -470,6 +485,12 @@ class UiState:
         """
         [MS19-B6] Indicates if the current analysis result can be saved as VMD.
         """
+        if (
+            self.save_blocked
+            or self.profile_draft_active
+            or bool(self.logical_vowel_limit_violations)
+        ):
+            return False
         if not self.analysis_ready or self.analysis_pending_rebuild:
             return False
         timeline = getattr(self.current_timing_plan, "timeline", None)

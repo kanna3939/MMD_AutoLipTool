@@ -127,6 +127,7 @@ class ClosureIssuerContext:
     explicit_requirement_boundaries: tuple[ClosureExplicitBoundary, ...] = ()
     transition_admission: TransitionClosureAdmission | None = None
     schedule_admission: object | None = None
+    logical_vowel_upper_limits: tuple[tuple[str, float], ...] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.legacy_context, FinalMorphFullSnapshotIssuerContext):
@@ -293,7 +294,16 @@ def _verify_source_context(
             if issuer.baseline_points != expected_baseline:
                 raise ClosureIssuerError("bounded baseline differs from source-derived points and closure guards")
         elif admission is None:
-            resolved = resolve_effective_shape_plan(legacy.base_input, legacy.adjustment_snapshot)
+            logical_limits = (
+                None
+                if issuer.logical_vowel_upper_limits is None
+                else dict(issuer.logical_vowel_upper_limits)
+            )
+            resolved = resolve_effective_shape_plan(
+                legacy.base_input,
+                legacy.adjustment_snapshot,
+                logical_vowel_upper_limits=logical_limits,
+            )
             effective_digest = effective_plan_snapshot_digest(resolved)
         else:
             try:

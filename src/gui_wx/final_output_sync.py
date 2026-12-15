@@ -13,8 +13,13 @@ from src.core.effective_shape_plan import (
     resolve_effective_shape_plan,
 )
 from src.core.event_adjustment import AdjustmentLayerSnapshot
+from src.core.extended_model_profiles import ExtendedProfileSnapshot
 from src.core.final_morph_closure_plan import ClosureContract
 from src.core.final_morph_closure_plan import ClosureIssue
+from src.core.final_output_gate import (
+    ExtendedTargetOutputBinding,
+    build_and_validate_extended_output_binding,
+)
 from src.core.output_diagnostics import DiagnosticSnapshotInput
 from src.core.preview_transform import _build_preview_data_from_validated_consumer_view
 from src.core.final_output_projection import (
@@ -106,6 +111,7 @@ class FinalOutputInputSnapshot:
     cleanup_evaluation_request: CleanupEvaluationRequest | None = None
     default_cleanup_selection: DefaultCleanupSelection | None = None
     resolve_effective_plan_in_worker: bool = False
+    extended_profile_snapshot: ExtendedProfileSnapshot | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.origin, FinalOutputOrigin):
@@ -158,6 +164,10 @@ class FinalOutputInputSnapshot:
         bounded = bounded_policy is not None and bounded_policy.policy_id == TRANSITION_POLICY_V2
         if type(self.resolve_effective_plan_in_worker) is not bool:
             raise ValueError("resolve_effective_plan_in_worker must be a bool")
+        if self.extended_profile_snapshot is not None and not isinstance(
+            self.extended_profile_snapshot, ExtendedProfileSnapshot
+        ):
+            raise ValueError("extended_profile_snapshot is invalid")
         if (
             not isinstance(self.effective_plan, EffectiveShapePlan)
             and not (
@@ -225,9 +235,15 @@ def _build_selected_shared_output_result(
         if cancelled is not None and cancelled():
             return FinalOutputSyncResult("stale")
         try:
+            logical_limits = (
+                None
+                if snapshot.extended_profile_snapshot is None
+                else dict(snapshot.extended_profile_snapshot.limits.logical_vowel_limits)
+            )
             effective_plan = resolve_effective_shape_plan(
                 snapshot.base_input,
                 snapshot.adjustment_snapshot,
+                logical_vowel_upper_limits=logical_limits,
             )
         except Exception as error:
             return _failure_result(
@@ -287,6 +303,17 @@ def _build_selected_shared_output_result(
                     context,
                     consumer_view,
                 )
+            extended_binding: ExtendedTargetOutputBinding | None = None
+            if snapshot.extended_profile_snapshot is not None:
+                extended_binding = build_and_validate_extended_output_binding(
+                    context,
+                    snapshot.extended_profile_snapshot,
+                )
+                if diagnostics_snapshot is not None:
+                    diagnostics_snapshot = replace(
+                        diagnostics_snapshot,
+                        extended_output_summary=extended_binding.diagnostic_summary,
+                    )
             cleanup_digest = context.input_identity.cleanup_input_digest
             return FinalOutputSyncResult(
                 "valid",
@@ -301,6 +328,7 @@ def _build_selected_shared_output_result(
                     if snapshot.default_cleanup_selection is None
                     else snapshot.default_cleanup_selection.selection_digest
                 ),
+                extended_output_binding=extended_binding,
             )
         except Exception as error:
             return _failure_result(
@@ -333,6 +361,11 @@ def _build_selected_shared_output_result(
             else None
         )
         bounded = transition_policy is not None and transition_policy.policy_id == TRANSITION_POLICY_V2
+        logical_limits = (
+            None
+            if snapshot.extended_profile_snapshot is None
+            else dict(snapshot.extended_profile_snapshot.limits.logical_vowel_limits)
+        )
         issuer_context = None if bounded else build_closure_issuer_context(
             origin=snapshot.origin,
             base_input=snapshot.base_input,
@@ -341,6 +374,7 @@ def _build_selected_shared_output_result(
             manual_revision=snapshot.manual_revision,
             resolved_profile_id=snapshot.resolved_profile_id,
             output_morph_names=snapshot.output_morph_names,
+            logical_vowel_upper_limits=logical_limits,
         )
         if snapshot.transition_evaluation_request is not None or bounded:
             acoustic = snapshot.transition_acoustic_snapshot
@@ -392,7 +426,8 @@ def _build_selected_shared_output_result(
                     normalized_text_path=snapshot.normalized_text_path,
                     closure_contract=snapshot.closure_contract,
                     ticket=snapshot.ticket,lifecycle_epoch=snapshot.lifecycle_epoch,
-                    lifecycle_signature=snapshot.lifecycle_signature,cancelled=cancelled)
+                    lifecycle_signature=snapshot.lifecycle_signature,cancelled=cancelled,
+                    logical_vowel_upper_limits=logical_limits)
             else:
                 result = build_transition_shared_final_output_context(
                     origin=snapshot.origin,
@@ -450,6 +485,17 @@ def _build_selected_shared_output_result(
                 result.context,
                 consumer_view,
             )
+        extended_binding: ExtendedTargetOutputBinding | None = None
+        if snapshot.extended_profile_snapshot is not None:
+            extended_binding = build_and_validate_extended_output_binding(
+                result.context,
+                snapshot.extended_profile_snapshot,
+            )
+            if diagnostics_snapshot is not None:
+                diagnostics_snapshot = replace(
+                    diagnostics_snapshot,
+                    extended_output_summary=extended_binding.diagnostic_summary,
+                )
         return FinalOutputSyncResult(
             "valid",
             context=result.context,
@@ -464,6 +510,7 @@ def _build_selected_shared_output_result(
                 result.expected_application_binding_digest
                 or expected_application_binding_digest
             ),
+            extended_output_binding=extended_binding,
         )
     except Exception as error:
         return _failure_result(
@@ -689,6 +736,7 @@ def request_shared_final_output(
     cleanup_evaluation_request: CleanupEvaluationRequest | None = None,
     default_cleanup_selection: DefaultCleanupSelection | None = None,
     resolve_effective_plan_in_worker: bool = False,
+    extended_profile_snapshot: ExtendedProfileSnapshot | None = None,
 ) -> FinalOutputRequest | None:
     """Capture one coherent UI snapshot, then submit only immutable values to the worker."""
     if not isinstance(lifecycle, FinalOutputState):
@@ -746,6 +794,7 @@ def request_shared_final_output(
             cleanup_evaluation_request=cleanup_evaluation_request,
             default_cleanup_selection=default_cleanup_selection,
             resolve_effective_plan_in_worker=resolve_effective_plan_in_worker,
+            extended_profile_snapshot=extended_profile_snapshot,
         )
         request = FinalOutputRequest(
             snapshot=snapshot,

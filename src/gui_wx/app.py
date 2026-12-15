@@ -241,6 +241,26 @@ class AutoLipToolApp(wx.App):
                 whisper_model_selection_state=startup[
                     "whisper_model_selection_state"
                 ],
+                active_profile_kind=startup.get("active_profile_kind", "none"),
+                resolved_extended_profile=startup.get("resolved_extended_profile"),
+                extended_profile_snapshot=startup.get("extended_profile_snapshot"),
+                application_morph_upper_limit=startup.get(
+                    "application_morph_upper_limit"
+                ),
+                application_morph_upper_limit_source=startup.get(
+                    "application_morph_upper_limit_source", "default"
+                ),
+                ini_status=startup.get("ini_status", "ok"),
+                ini_raw_bytes_sha256=startup.get("ini_raw_bytes_sha256"),
+                save_blocked=bool(startup.get("save_blocked", False)),
+                save_blocked_reason=startup.get("save_blocked_reason"),
+                preserved_raw_profile_id=startup.get("preserved_raw_profile_id"),
+                preserved_raw_baseline_preset_id=startup.get(
+                    "preserved_raw_baseline_preset_id"
+                ),
+                can_persist_unrelated_settings=bool(
+                    startup.get("can_persist_unrelated_settings", True)
+                ),
             )
 
         self.controller.start_whisper_availability_scan()

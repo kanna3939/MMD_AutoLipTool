@@ -413,6 +413,41 @@ def format_diagnostic_report(
             ]
         )
 
+    session_summary = getattr(snapshot, "model_profile_session_summary", None)
+    if session_summary is not None:
+        lines.extend(
+            [
+                "",
+                "[Model Profile Session]",
+                f"Active Profile Kind: {_single_line(session_summary.active_profile_kind)}",
+                "Application Morph Upper Limit (G): "
+                f"{_single_line(session_summary.application_morph_upper_limit)}",
+                "Application Morph Upper Limit Source: "
+                f"{_single_line(session_summary.application_morph_upper_limit_source)}",
+                f"INI Status: {_single_line(session_summary.ini_status)}",
+                f"Save Blocked: {_display_bool(session_summary.save_blocked)}",
+                f"Save Blocked Reason: {_single_line(session_summary.save_blocked_reason)}",
+                f"Profile Draft Active: {_display_bool(session_summary.profile_draft_active)}",
+                "Logical Vowel Limit Violation Count: "
+                f"{len(session_summary.logical_vowel_limit_violations)}",
+            ]
+        )
+
+    extended_summary = getattr(snapshot, "extended_output_summary", None)
+    if extended_summary is not None:
+        lines.extend(
+            [
+                "",
+                "[Model Profile Transform]",
+                f"Profile ID: {_single_line(extended_summary.profile_id)}",
+                f"Owned Target Morph Count: {extended_summary.owned_target_morph_count}",
+                f"Target Record Count: {extended_summary.record_count}",
+                f"Numeric Policy ID: {_single_line(extended_summary.numeric_policy_id)}",
+                f"Curve Policy ID: {_single_line(extended_summary.curve_policy_id)}",
+                f"Profile Snapshot Digest: {_single_line(extended_summary.profile_snapshot_digest)}",
+            ]
+        )
+
     lines.extend(["", "[Diagnostics]"])
 
     if not snapshot.items:

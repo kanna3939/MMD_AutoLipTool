@@ -13,13 +13,21 @@ from src.core.final_output_gate import (
     VerifiedVmdSaveRequest,
     validate_shared_save_request,
     validate_shared_output_readback,
+    validate_shared_target_morph_readback,
 )
+from src.core.target_morph_validation import TargetMorphValidationError
 from src.vmd_writer.verified_morph_output import (
     VerifiedMorphOutputError,
     VerifiedVmdEvidence,
     validate_verified_morph_readback,
     verify_evidence_unchanged,
     write_verified_morph_vmd,
+)
+from src.vmd_writer.verified_target_morph_output import (
+    VerifiedTargetMorphOutputError,
+    VerifiedTargetMorphVmdEvidence,
+    verify_target_morph_evidence_unchanged,
+    write_verified_target_morph_vmd,
 )
 
 
@@ -30,7 +38,14 @@ def _validate_request_readback(
     request: VerifiedVmdSaveRequest,
     output_path: Path,
     projection,
-) -> VerifiedVmdEvidence:
+) -> VerifiedVmdEvidence | VerifiedTargetMorphVmdEvidence:
+    if request.extended_output_binding is not None:
+        return validate_shared_target_morph_readback(
+            request.context,
+            output_path,
+            request.extended_output_binding,
+            model_name=request.model_name,
+        )
     if request.context.transition_binding is not None or request.context.cleanup_binding is not None:
         return validate_shared_output_readback(
             request.context,
@@ -43,6 +58,14 @@ def _validate_request_readback(
         request.context.candidate.plan,
         model_name=request.model_name,
     )
+
+
+def _verify_request_evidence_unchanged(
+    evidence: VerifiedVmdEvidence | VerifiedTargetMorphVmdEvidence,
+) -> bool:
+    if isinstance(evidence, VerifiedTargetMorphVmdEvidence):
+        return verify_target_morph_evidence_unchanged(evidence)
+    return verify_evidence_unchanged(evidence)
 
 
 class VerifiedVmdSaveError(RuntimeError):
@@ -60,7 +83,7 @@ class VerifiedVmdSaveTerminalResult:
     final_path: Path | None
     temporary_path: Path | None
     commit_phase: str
-    evidence: VerifiedVmdEvidence | None
+    evidence: VerifiedVmdEvidence | VerifiedTargetMorphVmdEvidence | None
     cleanup_error: str | None = None
 
     def __post_init__(self) -> None:
@@ -231,7 +254,7 @@ def run_verified_vmd_save(
     """Create, verify, and atomically commit one shared-output VMD."""
     temporary_path: Path | None = None
     owner_identity: tuple[int | None, int | None] | None = None
-    evidence: VerifiedVmdEvidence | None = None
+    evidence: VerifiedVmdEvidence | VerifiedTargetMorphVmdEvidence | None = None
     phase = "before_write"
 
     def finish(result: VerifiedVmdSaveTerminalResult) -> VerifiedVmdSaveTerminalResult:
@@ -258,7 +281,16 @@ def run_verified_vmd_save(
                 request.job_id, "cancelled", "output_cancelled", False, None, None,
                 "before_write", None,
             ))
-        projection = validate_shared_save_request(request)
+        if request.extended_output_binding is not None:
+            try:
+                projection = validate_shared_save_request(request)
+            except (TargetMorphValidationError, ValueError) as error:
+                raise VerifiedVmdSaveError(
+                    "vmd_validation_failed",
+                    "extended target morph validation failed before write",
+                ) from error
+        else:
+            projection = validate_shared_save_request(request)
         final_path = _validate_request_target(request)
         current_final_identity = capture_vmd_file_identity(final_path)
         if current_final_identity != request.expected_existing_file_identity:
@@ -287,12 +319,25 @@ def run_verified_vmd_save(
         phase = "writing"
         cancel_token.set_phase(phase)
         try:
-            write_verified_morph_vmd(
-                temporary_path,
-                projection,
-                model_name=request.model_name,
-            )
-        except (OSError, VerifiedMorphOutputError, TypeError, ValueError) as error:
+            if request.extended_output_binding is not None:
+                write_verified_target_morph_vmd(
+                    temporary_path,
+                    request.extended_output_binding.projection,
+                    model_name=request.model_name,
+                )
+            else:
+                write_verified_morph_vmd(
+                    temporary_path,
+                    projection,
+                    model_name=request.model_name,
+                )
+        except (
+            OSError,
+            VerifiedMorphOutputError,
+            VerifiedTargetMorphOutputError,
+            TypeError,
+            ValueError,
+        ) as error:
             raise VerifiedVmdSaveError("vmd_write_failed", "verified VMD writing failed") from error
 
         if cancel_token.cancel_requested:
@@ -308,9 +353,16 @@ def run_verified_vmd_save(
                 temporary_path,
                 projection,
             )
-        except (OSError, VerifiedMorphOutputError, TypeError, ValueError) as error:
+        except (
+            OSError,
+            VerifiedMorphOutputError,
+            VerifiedTargetMorphOutputError,
+            TargetMorphValidationError,
+            TypeError,
+            ValueError,
+        ) as error:
             raise VerifiedVmdSaveError("vmd_validation_failed", "verified VMD readback failed") from error
-        if not verify_evidence_unchanged(evidence):
+        if not _verify_request_evidence_unchanged(evidence):
             raise VerifiedVmdSaveError("vmd_validation_failed", "verified temporary VMD changed after readback")
         if _owned_file_identity(temporary_path) != owner_identity:
             raise VerifiedVmdSaveError("vmd_validation_failed", "temporary VMD ownership changed")
@@ -335,7 +387,7 @@ def run_verified_vmd_save(
             raise VerifiedVmdSaveError("delivery_state_stale", "save state changed before commit")
 
         phase = "before_commit"
-        if not verify_evidence_unchanged(evidence):
+        if not _verify_request_evidence_unchanged(evidence):
             raise VerifiedVmdSaveError("vmd_validation_failed", "temporary VMD changed before commit")
         current_final_identity = capture_vmd_file_identity(final_path)
         if current_final_identity != request.expected_existing_file_identity:
@@ -369,7 +421,7 @@ def run_verified_vmd_save(
             final_path,
             projection,
         )
-        if not verify_evidence_unchanged(final_evidence):
+        if not _verify_request_evidence_unchanged(final_evidence):
             return finish(VerifiedVmdSaveTerminalResult(
                 request.job_id,
                 "failed",

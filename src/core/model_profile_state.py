@@ -6,6 +6,14 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Literal
 
+from .extended_model_profiles import (
+    ExtendedModelProfile,
+    ExtendedProfileContractError,
+    ExtendedProfileSnapshot,
+    ResolvedExtendedModelProfile,
+    ResolvedExtendedProfileLimits,
+    resolve_extended_model_profile,
+)
 from .generation_presets import (
     GenerationPreset,
     GenerationSettings,
@@ -57,6 +65,27 @@ class ModelProfileResolutionStatus(str, Enum):
     RESOLVED = "resolved"
     FALLBACK_PROFILE_DEFAULT = "fallback_profile_default"
     FALLBACK_NO_PROFILE = "fallback_no_profile"
+
+
+class ProfileSessionStatus(str, Enum):
+    EXPLICIT_NO_PROFILE = "explicit_no_profile"
+    RESOLVED_LEGACY = "resolved_legacy"
+    RESOLVED_EXTENDED = "resolved_extended"
+    FALLBACK_LEGACY_DEFAULT_PRESET_MISSING = "fallback_legacy_default_preset_missing"
+    BLOCKED_PROFILE_UNRESOLVED = "blocked_profile_unresolved"
+    BLOCKED_INI_MISSING = "blocked_ini_missing"
+    BLOCKED_INI_UNREADABLE = "blocked_ini_unreadable"
+    BLOCKED_INI_INVALID_IDENTITY = "blocked_ini_invalid_identity"
+
+
+_BLOCKED_SESSION_STATUSES = frozenset(
+    {
+        ProfileSessionStatus.BLOCKED_PROFILE_UNRESOLVED,
+        ProfileSessionStatus.BLOCKED_INI_MISSING,
+        ProfileSessionStatus.BLOCKED_INI_UNREADABLE,
+        ProfileSessionStatus.BLOCKED_INI_INVALID_IDENTITY,
+    }
+)
 
 
 def _require_optional_id(value: object, field_name: str) -> str | None:
@@ -732,7 +761,11 @@ def validate_generation_preset_mutation(
             "profile_reference_check_unavailable",
             "profile references cannot be checked",
         )
-    profiles = _profiles_from_load_result(profile_load_result)
+    profiles = (
+        tuple(profile_load_result.all_profiles)
+        if getattr(profile_load_result, "all_profiles", None)
+        else _profiles_from_load_result(profile_load_result)
+    )
     if any(profile.default_preset_id == target.id for profile in profiles):
         return _guard_rejected(
             "preset_referenced_by_profile",
@@ -767,18 +800,335 @@ def validate_active_profile_direct_edit(
     return _guard_allowed()
 
 
+@dataclass(frozen=True)
+class ProfileSessionResolution:
+    status: ProfileSessionStatus
+    save_blocked: bool
+    reason_code: str | None
+    legacy_resolution: ResolvedModelProfile | None = None
+    extended_resolution: ResolvedExtendedModelProfile | None = None
+    preserved_raw_profile_id: str | None = None
+    preserved_raw_baseline_preset_id: str | None = None
+    can_persist_unrelated_settings: bool = True
+    identity_correction_required: bool = False
+    active_preset_id: str | None = None
+    active_model_profile_id: str | None = None
+    active_profile_baseline_preset_id: str | None = None
+    resolved_application_base_morph_upper_limit: float = 0.9
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.status, ProfileSessionStatus):
+            raise ValueError("status must be ProfileSessionStatus")
+        if type(self.save_blocked) is not bool:
+            raise ValueError("save_blocked must be bool")
+        if type(self.can_persist_unrelated_settings) is not bool:
+            raise ValueError("can_persist_unrelated_settings must be bool")
+        if type(self.identity_correction_required) is not bool:
+            raise ValueError("identity_correction_required must be bool")
+        _require_strict_upper(
+            self.resolved_application_base_morph_upper_limit,
+            "resolved_application_base_morph_upper_limit",
+        )
+        if self.status in _BLOCKED_SESSION_STATUSES:
+            if not self.save_blocked:
+                raise ValueError("blocked session status must have save_blocked=True")
+            if not self.reason_code:
+                raise ValueError("blocked session status must have a reason_code")
+            if self.status in (
+                ProfileSessionStatus.BLOCKED_INI_MISSING,
+                ProfileSessionStatus.BLOCKED_INI_UNREADABLE,
+            ) and self.can_persist_unrelated_settings:
+                raise ValueError(
+                    "missing or unreadable INI session must not allow persisting unrelated settings"
+                )
+        else:
+            if self.save_blocked:
+                raise ValueError("non-blocked session status must have save_blocked=False")
+            if self.status is ProfileSessionStatus.RESOLVED_LEGACY:
+                if self.legacy_resolution is None or self.extended_resolution is not None:
+                    raise ValueError("RESOLVED_LEGACY must have legacy_resolution only")
+            elif self.status is ProfileSessionStatus.RESOLVED_EXTENDED:
+                if self.extended_resolution is None or self.legacy_resolution is not None:
+                    raise ValueError("RESOLVED_EXTENDED must have extended_resolution only")
+            elif self.status in (
+                ProfileSessionStatus.EXPLICIT_NO_PROFILE,
+                ProfileSessionStatus.FALLBACK_LEGACY_DEFAULT_PRESET_MISSING,
+            ):
+                if self.legacy_resolution is None or self.extended_resolution is not None:
+                    raise ValueError("no-profile session must have legacy_resolution only")
+
+
+def resolve_startup_profile_session(
+    *,
+    ini_status: Literal["ok", "missing", "unreadable", "invalid_identity"],
+    application_generation_settings: GenerationSettings,
+    application_morph_upper_limit: float,
+    raw_active_preset_id: str | None,
+    raw_active_model_profile_id: str | None,
+    raw_active_profile_baseline_preset_id: str | None,
+    profile_load_result: ProfileLoadResult,
+    preset_load_result: PresetLoadResult,
+) -> ProfileSessionResolution:
+    if ini_status not in ("ok", "missing", "unreadable", "invalid_identity"):
+        raise ValueError(f"unsupported ini_status: {ini_status!r}")
+    if not isinstance(application_generation_settings, GenerationSettings):
+        raise ValueError("application_generation_settings must be GenerationSettings")
+    application_upper = _require_strict_upper(
+        application_morph_upper_limit,
+        "application_morph_upper_limit",
+    )
+    raw_active_preset_id = _require_optional_id(raw_active_preset_id, "raw_active_preset_id")
+    if not isinstance(profile_load_result, ProfileLoadResult):
+        raise ValueError("profile_load_result must be ProfileLoadResult")
+    presets = _presets_from_load_result(preset_load_result)
+
+    if ini_status == "missing":
+        return ProfileSessionResolution(
+            status=ProfileSessionStatus.BLOCKED_INI_MISSING,
+            save_blocked=True,
+            reason_code="ini_missing",
+            preserved_raw_profile_id=None,
+            preserved_raw_baseline_preset_id=None,
+            can_persist_unrelated_settings=False,
+            resolved_application_base_morph_upper_limit=application_upper,
+        )
+
+    if ini_status == "unreadable":
+        return ProfileSessionResolution(
+            status=ProfileSessionStatus.BLOCKED_INI_UNREADABLE,
+            save_blocked=True,
+            reason_code="ini_unreadable",
+            preserved_raw_profile_id=None,
+            preserved_raw_baseline_preset_id=None,
+            can_persist_unrelated_settings=False,
+            resolved_application_base_morph_upper_limit=application_upper,
+        )
+
+    if ini_status == "invalid_identity":
+        return ProfileSessionResolution(
+            status=ProfileSessionStatus.BLOCKED_INI_INVALID_IDENTITY,
+            save_blocked=True,
+            reason_code="ini_invalid_identity",
+            preserved_raw_profile_id=raw_active_model_profile_id,
+            preserved_raw_baseline_preset_id=raw_active_profile_baseline_preset_id,
+            can_persist_unrelated_settings=True,
+            resolved_application_base_morph_upper_limit=application_upper,
+        )
+
+    if raw_active_model_profile_id is None:
+        if raw_active_profile_baseline_preset_id is not None:
+            return ProfileSessionResolution(
+                status=ProfileSessionStatus.BLOCKED_INI_INVALID_IDENTITY,
+                save_blocked=True,
+                reason_code="orphan_profile_baseline",
+                preserved_raw_profile_id=None,
+                preserved_raw_baseline_preset_id=raw_active_profile_baseline_preset_id,
+                can_persist_unrelated_settings=True,
+                resolved_application_base_morph_upper_limit=application_upper,
+            )
+        active_id, active_name = _resolve_active_preset(
+            application_generation_settings,
+            raw_active_preset_id,
+            presets,
+        )
+        no_prof = _resolved_no_profile(
+            generation_settings=application_generation_settings,
+            morph_upper_limit=application_upper,
+            active_preset_id=active_id,
+            active_preset_display_name=active_name,
+            status=ModelProfileResolutionStatus.NO_PROFILE,
+            reason=None,
+        )
+        return ProfileSessionResolution(
+            status=ProfileSessionStatus.EXPLICIT_NO_PROFILE,
+            save_blocked=False,
+            reason_code=None,
+            legacy_resolution=no_prof,
+            can_persist_unrelated_settings=True,
+            identity_correction_required=(active_id != raw_active_preset_id),
+            active_preset_id=active_id,
+            active_model_profile_id=None,
+            active_profile_baseline_preset_id=None,
+            resolved_application_base_morph_upper_limit=application_upper,
+        )
+
+    if not profile_load_result.mutation_available:
+        return ProfileSessionResolution(
+            status=ProfileSessionStatus.BLOCKED_PROFILE_UNRESOLVED,
+            save_blocked=True,
+            reason_code="profile_store_unavailable",
+            preserved_raw_profile_id=raw_active_model_profile_id,
+            preserved_raw_baseline_preset_id=raw_active_profile_baseline_preset_id,
+            can_persist_unrelated_settings=True,
+            resolved_application_base_morph_upper_limit=application_upper,
+        )
+
+    profile = _find_by_id(profile_load_result.all_profiles, raw_active_model_profile_id)
+    if profile is None:
+        return ProfileSessionResolution(
+            status=ProfileSessionStatus.BLOCKED_PROFILE_UNRESOLVED,
+            save_blocked=True,
+            reason_code="active_profile_not_found",
+            preserved_raw_profile_id=raw_active_model_profile_id,
+            preserved_raw_baseline_preset_id=raw_active_profile_baseline_preset_id,
+            can_persist_unrelated_settings=True,
+            resolved_application_base_morph_upper_limit=application_upper,
+        )
+
+    if isinstance(profile, ModelProfile):
+        default_preset = _find_preset(presets, profile.default_preset_id)
+        if default_preset is None:
+            active_id, active_name = _resolve_active_preset(
+                application_generation_settings,
+                raw_active_preset_id,
+                presets,
+            )
+            fallback_res = _resolved_no_profile(
+                generation_settings=application_generation_settings,
+                morph_upper_limit=application_upper,
+                active_preset_id=active_id,
+                active_preset_display_name=active_name,
+                status=ModelProfileResolutionStatus.FALLBACK_NO_PROFILE,
+                reason="profile_default_preset_not_found",
+            )
+            return ProfileSessionResolution(
+                status=ProfileSessionStatus.FALLBACK_LEGACY_DEFAULT_PRESET_MISSING,
+                save_blocked=False,
+                reason_code="profile_default_preset_not_found",
+                legacy_resolution=fallback_res,
+                can_persist_unrelated_settings=True,
+                identity_correction_required=True,
+                active_preset_id=active_id,
+                active_model_profile_id=None,
+                active_profile_baseline_preset_id=None,
+                resolved_application_base_morph_upper_limit=application_upper,
+            )
+        baseline = _find_preset(presets, raw_active_profile_baseline_preset_id)
+        fallback = baseline is None
+        if baseline is None:
+            baseline = default_preset
+        legacy_status = (
+            ModelProfileResolutionStatus.FALLBACK_PROFILE_DEFAULT
+            if fallback
+            else ModelProfileResolutionStatus.RESOLVED
+        )
+        legacy_reason = "runtime_baseline_preset_not_found" if fallback else None
+        resolved = _resolved_profile(
+            profile=profile,
+            baseline=baseline,
+            application_morph_upper_limit=application_upper,
+            status=legacy_status,
+            reason=legacy_reason,
+        )
+        return ProfileSessionResolution(
+            status=ProfileSessionStatus.RESOLVED_LEGACY,
+            save_blocked=False,
+            reason_code=legacy_reason,
+            legacy_resolution=resolved,
+            can_persist_unrelated_settings=True,
+            identity_correction_required=(
+                raw_active_preset_id is not None
+                or raw_active_model_profile_id != profile.id
+                or raw_active_profile_baseline_preset_id != baseline.id
+            ),
+            active_preset_id=None,
+            active_model_profile_id=profile.id,
+            active_profile_baseline_preset_id=baseline.id,
+            resolved_application_base_morph_upper_limit=application_upper,
+        )
+
+    assert isinstance(profile, ExtendedModelProfile)
+    default_preset = _find_preset(presets, profile.default_preset_id)
+    if default_preset is None:
+        return ProfileSessionResolution(
+            status=ProfileSessionStatus.BLOCKED_PROFILE_UNRESOLVED,
+            save_blocked=True,
+            reason_code="extended_profile_default_preset_not_found",
+            preserved_raw_profile_id=raw_active_model_profile_id,
+            preserved_raw_baseline_preset_id=raw_active_profile_baseline_preset_id,
+            can_persist_unrelated_settings=True,
+            resolved_application_base_morph_upper_limit=application_upper,
+        )
+
+    ext_resolved = resolve_extended_model_profile(
+        profile,
+        presets,
+        application_upper,
+        runtime_baseline_preset_id=raw_active_profile_baseline_preset_id,
+        profile_schema=profile_load_result.schema_version,
+    )
+    return ProfileSessionResolution(
+        status=ProfileSessionStatus.RESOLVED_EXTENDED,
+        save_blocked=False,
+        reason_code=ext_resolved.fallback_reason if ext_resolved.fallback_used else None,
+        extended_resolution=ext_resolved,
+        can_persist_unrelated_settings=True,
+        identity_correction_required=(
+            raw_active_preset_id is not None
+            or raw_active_model_profile_id != profile.id
+            or raw_active_profile_baseline_preset_id != ext_resolved.baseline_preset_id
+        ),
+        active_preset_id=None,
+        active_model_profile_id=profile.id,
+        active_profile_baseline_preset_id=ext_resolved.baseline_preset_id,
+        resolved_application_base_morph_upper_limit=application_upper,
+    )
+
+
+def resolve_explicit_no_profile_session(
+    *,
+    current_generation_settings: GenerationSettings,
+    current_morph_upper_limit: float,
+    presets: Iterable[GenerationPreset],
+) -> ProfileSessionResolution:
+    if not isinstance(current_generation_settings, GenerationSettings):
+        raise ValueError("current_generation_settings must be GenerationSettings")
+    upper = _require_strict_upper(current_morph_upper_limit, "current_morph_upper_limit")
+    active_id, active_name = _resolve_exact_preset(
+        current_generation_settings,
+        _all_presets(presets),
+    )
+    no_prof = _resolved_no_profile(
+        generation_settings=current_generation_settings,
+        morph_upper_limit=upper,
+        active_preset_id=active_id,
+        active_preset_display_name=active_name,
+    )
+    return ProfileSessionResolution(
+        status=ProfileSessionStatus.EXPLICIT_NO_PROFILE,
+        save_blocked=False,
+        reason_code=None,
+        legacy_resolution=no_prof,
+        can_persist_unrelated_settings=True,
+        identity_correction_required=False,
+        active_preset_id=active_id,
+        active_model_profile_id=None,
+        active_profile_baseline_preset_id=None,
+        resolved_application_base_morph_upper_limit=upper,
+    )
+
+
 __all__ = [
     "ModelProfileResolutionStatus",
     "ModelProfileState",
+    "ProfileSessionResolution",
+    "ProfileSessionStatus",
     "ResolvedModelProfile",
     "ModelProfileResolutionResult",
     "StartupModelProfileResolution",
     "RuntimeMutationGuardResult",
     "resolve_startup_model_profile",
+    "resolve_startup_profile_session",
+    "resolve_explicit_no_profile_session",
     "resolve_model_profile_apply",
     "resolve_active_profile_preset_apply",
     "resolve_no_profile",
     "validate_model_profile_mutation",
     "validate_generation_preset_mutation",
     "validate_active_profile_direct_edit",
+    "ExtendedProfileContractError",
+    "ExtendedProfileSnapshot",
+    "ResolvedExtendedModelProfile",
+    "ResolvedExtendedProfileLimits",
+    "resolve_extended_model_profile",
 ]

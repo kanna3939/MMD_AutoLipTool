@@ -9,15 +9,29 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .event_adjustment import validate_long_vowel_mode
-from .morph_name_sets import get_builtin_morph_name_set
+from .morph_name_sets import SEMANTIC_VOWEL_ORDER, get_builtin_morph_name_set
 from .settings_store import SettingsStore
+from .windows_file_guard import (
+    BackupVerificationError,
+    FileAlreadyExistsError,
+    FileConflictError,
+    FileGuardError,
+    FileLockedError,
+    atomic_create_new_file,
+    compute_bytes_sha256,
+    exclusive_verified_update,
+)
+
+if TYPE_CHECKING:
+    from .extended_model_profiles import ExtendedModelProfile
 
 
 PROFILES_FILE_NAME = "profiles.json"
 PROFILES_SCHEMA_VERSION = 1
+PROFILES_SCHEMA_VERSION_V2 = 2
 MAX_USER_PROFILES = 100
 
 _PROFILE_ENTRY_KEYS = frozenset(
@@ -30,6 +44,21 @@ _PROFILE_ENTRY_KEYS = frozenset(
         "default_preset_id",
     }
 )
+_PROFILE_V2_LEGACY_KEYS = _PROFILE_ENTRY_KEYS | frozenset({"profile_kind"})
+_PROFILE_V2_EXTENDED_KEYS = frozenset(
+    {
+        "profile_kind",
+        "id",
+        "display_name",
+        "morph_upper_limit",
+        "generation_overrides",
+        "default_preset_id",
+        "vowel_rules",
+        "target_morph_limits",
+    }
+)
+_VOWEL_RULE_KEYS = frozenset({"enabled", "upper_limit", "targets"})
+_TARGET_MORPH_KEYS = frozenset({"name", "weight"})
 _PROFILE_ROOT_KEYS = frozenset({"schema_version", "user_profiles"})
 _OVERRIDE_KEYS = frozenset(
     {
@@ -216,9 +245,20 @@ class ProfileLoadResult:
     mutation_available: bool
     error_code: str | None
     error_message: str | None
+    extended_profiles: tuple[ExtendedModelProfile, ...] = ()
+    all_profiles: tuple[ModelProfile | ExtendedModelProfile, ...] = ()
+    schema_version: int = PROFILES_SCHEMA_VERSION
+    raw_bytes_sha256: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "user_profiles", tuple(self.user_profiles))
+        user_tuple = tuple(self.user_profiles)
+        extended_tuple = tuple(self.extended_profiles)
+        all_tuple = tuple(self.all_profiles)
+        if not all_tuple and (user_tuple or extended_tuple):
+            all_tuple = (*user_tuple, *extended_tuple)
+        object.__setattr__(self, "user_profiles", user_tuple)
+        object.__setattr__(self, "extended_profiles", extended_tuple)
+        object.__setattr__(self, "all_profiles", all_tuple)
         object.__setattr__(self, "profiles_path", Path(self.profiles_path))
 
 
@@ -230,6 +270,10 @@ class ProfileMutationResult:
     mutation_available: bool
     error_code: str | None
     error_message: str | None
+    extended_profiles: tuple[ExtendedModelProfile, ...] = ()
+    all_profiles: tuple[ModelProfile | ExtendedModelProfile, ...] = ()
+    schema_version: int = PROFILES_SCHEMA_VERSION
+    backup_path: Path | None = None
 
     def __post_init__(self) -> None:
         if self.operation not in {"create", "update", "delete"}:
@@ -239,7 +283,16 @@ class ProfileMutationResult:
                 raise ProfileContractError("successful mutation must not have an error")
         elif not self.error_code:
             raise ProfileContractError("failed mutation must have an error code")
-        object.__setattr__(self, "user_profiles", tuple(self.user_profiles))
+        user_tuple = tuple(self.user_profiles)
+        extended_tuple = tuple(self.extended_profiles)
+        all_tuple = tuple(self.all_profiles)
+        if not all_tuple and (user_tuple or extended_tuple):
+            all_tuple = (*user_tuple, *extended_tuple)
+        object.__setattr__(self, "user_profiles", user_tuple)
+        object.__setattr__(self, "extended_profiles", extended_tuple)
+        object.__setattr__(self, "all_profiles", all_tuple)
+        if self.backup_path is not None:
+            object.__setattr__(self, "backup_path", Path(self.backup_path))
 
 
 def _coerce_overrides(value: ProfileGenerationOverrides | Mapping[str, Any]) -> ProfileGenerationOverrides:
@@ -252,11 +305,114 @@ def _coerce_overrides(value: ProfileGenerationOverrides | Mapping[str, Any]) -> 
     )
 
 
-def _decode_user_profiles(payload: object) -> tuple[ModelProfile, ...]:
+def _loads_strict_json(raw_text: str) -> object:
+    def _object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise _ProfileFileError("duplicate_key", f"duplicate JSON key: {key!r}")
+            result[key] = value
+        return result
+
+    def _reject_constant(token: str) -> Any:
+        raise _ProfileFileError("invalid_json", f"non-finite JSON constant is not allowed: {token}")
+
+    return json.loads(
+        raw_text,
+        object_pairs_hook=_object_pairs_hook,
+        parse_constant=_reject_constant,
+    )
+
+
+def _extended_profile_from_dict(entry: dict[str, Any]) -> ExtendedModelProfile:
+    from .extended_model_profiles import (
+        ExtendedModelProfile,
+        LogicalVowelRule,
+        TargetMorphMapping,
+    )
+
+    if frozenset(entry) != _PROFILE_V2_EXTENDED_KEYS:
+        raise ProfileContractError("extended model profile entry has an invalid key set")
+
+    raw_vowel_rules = entry["vowel_rules"]
+    if type(raw_vowel_rules) is not dict or frozenset(raw_vowel_rules) != frozenset(SEMANTIC_VOWEL_ORDER):
+        raise ProfileContractError("vowel_rules must contain exactly the five semantic vowels")
+
+    parsed_rules: dict[str, LogicalVowelRule] = {}
+    for vowel in SEMANTIC_VOWEL_ORDER:
+        raw_rule = raw_vowel_rules[vowel]
+        if type(raw_rule) is not dict or frozenset(raw_rule) != _VOWEL_RULE_KEYS:
+            raise ProfileContractError(f"vowel_rules[{vowel}] has an invalid key set")
+        raw_targets = raw_rule["targets"]
+        if type(raw_targets) is not list:
+            raise ProfileContractError(f"vowel_rules[{vowel}].targets must be a list")
+        parsed_targets: list[TargetMorphMapping] = []
+        for raw_target in raw_targets:
+            if type(raw_target) is not dict or frozenset(raw_target) != _TARGET_MORPH_KEYS:
+                raise ProfileContractError(f"vowel_rules[{vowel}].targets entry has an invalid key set")
+            parsed_targets.append(
+                TargetMorphMapping(
+                    name=raw_target["name"],
+                    weight=raw_target["weight"],
+                )
+            )
+        parsed_rules[vowel] = LogicalVowelRule(
+            enabled=raw_rule["enabled"],
+            upper_limit=raw_rule["upper_limit"],
+            targets=tuple(parsed_targets),
+        )
+
+    raw_target_limits = entry["target_morph_limits"]
+    if type(raw_target_limits) is not dict:
+        raise ProfileContractError("target_morph_limits must be an object")
+
+    return ExtendedModelProfile(
+        id=entry["id"],
+        display_name=entry["display_name"],
+        morph_upper_limit=entry["morph_upper_limit"],
+        generation_overrides=ProfileGenerationOverrides.from_dict(
+            entry["generation_overrides"]
+        ),
+        default_preset_id=entry["default_preset_id"],
+        vowel_rules=parsed_rules,
+        target_morph_limits=raw_target_limits,
+    )
+
+
+def _extended_profile_to_json_dict(profile: ExtendedModelProfile) -> dict[str, object]:
+    vowel_rules_dict: dict[str, object] = {}
+    for vowel in SEMANTIC_VOWEL_ORDER:
+        rule = profile.vowel_rules[vowel]
+        vowel_rules_dict[vowel] = {
+            "enabled": rule.enabled,
+            "upper_limit": rule.upper_limit,
+            "targets": [
+                {"name": target.name, "weight": target.weight}
+                for target in rule.targets
+            ],
+        }
+    return {
+        "profile_kind": "extended",
+        "id": profile.id,
+        "display_name": profile.display_name,
+        "morph_upper_limit": profile.morph_upper_limit,
+        "generation_overrides": profile.generation_overrides.to_dict(),
+        "default_preset_id": profile.default_preset_id,
+        "vowel_rules": vowel_rules_dict,
+        "target_morph_limits": dict(profile.target_morph_limits),
+    }
+
+
+def _decode_profiles_document(
+    payload: object,
+) -> tuple[int, tuple[ModelProfile | ExtendedModelProfile, ...]]:
     if type(payload) is not dict or frozenset(payload) != _PROFILE_ROOT_KEYS:
         raise _ProfileFileError("invalid_schema", "profiles.json root has an invalid key set")
     schema_version = payload["schema_version"]
-    if type(schema_version) is not int or schema_version != PROFILES_SCHEMA_VERSION:
+    if type(schema_version) is not int or schema_version not in (
+        PROFILES_SCHEMA_VERSION,
+        PROFILES_SCHEMA_VERSION_V2,
+    ):
         raise _ProfileFileError("unsupported_schema", "profiles.json schema_version is unsupported")
     entries = payload["user_profiles"]
     if type(entries) is not list:
@@ -266,10 +422,24 @@ def _decode_user_profiles(payload: object) -> tuple[ModelProfile, ...]:
 
     seen_ids: set[str] = set()
     seen_names: set[str] = set()
-    decoded: list[ModelProfile] = []
+    decoded: list[ModelProfile | ExtendedModelProfile] = []
     for entry in entries:
         try:
-            profile = ModelProfile.from_dict(entry)
+            if schema_version == PROFILES_SCHEMA_VERSION:
+                profile: ModelProfile | ExtendedModelProfile = ModelProfile.from_dict(entry)
+            else:
+                if type(entry) is not dict:
+                    raise ProfileContractError("profile entry must be an object")
+                kind = entry.get("profile_kind")
+                if kind == "legacy":
+                    if frozenset(entry) != _PROFILE_V2_LEGACY_KEYS:
+                        raise ProfileContractError("legacy profile entry has an invalid key set")
+                    legacy_dict = {k: v for k, v in entry.items() if k != "profile_kind"}
+                    profile = ModelProfile.from_dict(legacy_dict)
+                elif kind == "extended":
+                    profile = _extended_profile_from_dict(entry)
+                else:
+                    raise ProfileContractError("profile_kind must be 'legacy' or 'extended'")
         except ProfileContractError as error:
             raise _ProfileFileError("invalid_schema", str(error)) from error
         if profile.id in seen_ids:
@@ -279,7 +449,14 @@ def _decode_user_profiles(payload: object) -> tuple[ModelProfile, ...]:
         seen_ids.add(profile.id)
         seen_names.add(profile.display_name)
         decoded.append(profile)
-    return tuple(decoded)
+    return (schema_version, tuple(decoded))
+
+
+def _decode_user_profiles(payload: object) -> tuple[ModelProfile, ...]:
+    schema_version, all_profiles = _decode_profiles_document(payload)
+    if schema_version != PROFILES_SCHEMA_VERSION:
+        raise _ProfileFileError("unsupported_schema", "profiles.json schema_version is unsupported")
+    return tuple(item for item in all_profiles if isinstance(item, ModelProfile))
 
 
 def _build_document(user_profiles: tuple[ModelProfile, ...]) -> dict[str, object]:
@@ -287,6 +464,43 @@ def _build_document(user_profiles: tuple[ModelProfile, ...]) -> dict[str, object
         "schema_version": PROFILES_SCHEMA_VERSION,
         "user_profiles": [profile.to_json_dict() for profile in user_profiles],
     }
+
+
+def _build_document_v2(
+    all_profiles: tuple[ModelProfile | ExtendedModelProfile, ...],
+) -> dict[str, object]:
+    serialized: list[dict[str, object]] = []
+    for profile in all_profiles:
+        if isinstance(profile, ModelProfile):
+            entry = {"profile_kind": "legacy", **profile.to_json_dict()}
+        else:
+            entry = _extended_profile_to_json_dict(profile)
+        serialized.append(entry)
+    return {
+        "schema_version": PROFILES_SCHEMA_VERSION_V2,
+        "user_profiles": serialized,
+    }
+
+
+def _serialize_and_verify_v2_bytes(
+    all_profiles: tuple[ModelProfile | ExtendedModelProfile, ...],
+) -> bytes:
+    document = _build_document_v2(all_profiles)
+    serialized = json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    encoded = serialized.encode("utf-8")
+    parsed = _loads_strict_json(encoded.decode("utf-8"))
+    verified_schema, verified_profiles = _decode_profiles_document(parsed)
+    if verified_schema != PROFILES_SCHEMA_VERSION_V2 or len(verified_profiles) != len(all_profiles):
+        raise _ProfileFileError("write_failed", "serialized schema 2 document failed round-trip verification")
+    return encoded
+
+
+def _split_profiles(
+    all_profiles: tuple[ModelProfile | ExtendedModelProfile, ...],
+) -> tuple[tuple[ModelProfile, ...], tuple[ExtendedModelProfile, ...]]:
+    legacy = tuple(item for item in all_profiles if isinstance(item, ModelProfile))
+    extended = tuple(item for item in all_profiles if not isinstance(item, ModelProfile))
+    return (legacy, extended)
 
 
 class ModelProfileStore:
@@ -314,6 +528,11 @@ class ModelProfileStore:
             self._settings_path.parent / PROFILES_FILE_NAME
         )
         self._user_profiles: tuple[ModelProfile, ...] = ()
+        self._extended_profiles: tuple[ExtendedModelProfile, ...] = ()
+        self._all_profiles: tuple[ModelProfile | ExtendedModelProfile, ...] = ()
+        self._schema_version: int = PROFILES_SCHEMA_VERSION
+        self._file_exists: bool = False
+        self._loaded_sha256: str | None = None
         self._load_completed = False
         self._mutation_available = False
         self._last_error_code: str | None = None
@@ -337,6 +556,22 @@ class ModelProfileStore:
         return self._user_profiles
 
     @property
+    def extended_profiles(self) -> tuple[ExtendedModelProfile, ...]:
+        return self._extended_profiles
+
+    @property
+    def all_profiles(self) -> tuple[ModelProfile | ExtendedModelProfile, ...]:
+        return self._all_profiles
+
+    @property
+    def schema_version(self) -> int:
+        return self._schema_version
+
+    @property
+    def loaded_sha256(self) -> str | None:
+        return self._loaded_sha256
+
+    @property
     def load_completed(self) -> bool:
         return self._load_completed
 
@@ -358,6 +593,11 @@ class ModelProfileStore:
 
     def load(self) -> ProfileLoadResult:
         self._user_profiles = ()
+        self._extended_profiles = ()
+        self._all_profiles = ()
+        self._schema_version = PROFILES_SCHEMA_VERSION
+        self._file_exists = False
+        self._loaded_sha256 = None
         self._load_completed = True
         self._mutation_available = True
         self._last_error_code = None
@@ -373,6 +613,10 @@ class ModelProfileStore:
                     mutation_available=True,
                     error_code=None,
                     error_message=None,
+                    extended_profiles=(),
+                    all_profiles=(),
+                    schema_version=PROFILES_SCHEMA_VERSION,
+                    raw_bytes_sha256=None,
                 )
             )
 
@@ -383,44 +627,61 @@ class ModelProfileStore:
                 error_message="profiles.json is not a regular file",
             )
 
+        raw_sha256: str | None = None
         try:
-            with self._profiles_path.open("r", encoding="utf-8") as handle:
-                payload = json.load(handle)
-            user_profiles = _decode_user_profiles(payload)
+            raw_bytes = self._profiles_path.read_bytes()
+            raw_sha256 = compute_bytes_sha256(raw_bytes)
+            raw_text = raw_bytes.decode("utf-8")
+            payload = _loads_strict_json(raw_text)
+            schema_version, all_profiles = _decode_profiles_document(payload)
         except json.JSONDecodeError as error:
             return self._load_failure(
                 file_exists=True,
                 error_code="invalid_json",
                 error_message=str(error),
+                raw_bytes_sha256=raw_sha256,
             )
         except UnicodeError as error:
             return self._load_failure(
                 file_exists=True,
                 error_code="read_failed",
                 error_message=str(error),
+                raw_bytes_sha256=raw_sha256,
             )
         except OSError as error:
             return self._load_failure(
                 file_exists=True,
                 error_code="read_failed",
                 error_message=str(error),
+                raw_bytes_sha256=raw_sha256,
             )
         except _ProfileFileError as error:
             return self._load_failure(
                 file_exists=True,
                 error_code=error.error_code,
                 error_message=str(error),
+                raw_bytes_sha256=raw_sha256,
             )
 
-        self._user_profiles = user_profiles
+        legacy_profiles, extended_profiles = _split_profiles(all_profiles)
+        self._user_profiles = legacy_profiles
+        self._extended_profiles = extended_profiles
+        self._all_profiles = all_profiles
+        self._schema_version = schema_version
+        self._file_exists = True
+        self._loaded_sha256 = raw_sha256
         return self._set_load_result(
             ProfileLoadResult(
-                user_profiles=user_profiles,
+                user_profiles=legacy_profiles,
                 profiles_path=self._profiles_path,
                 file_exists=True,
                 mutation_available=True,
                 error_code=None,
                 error_message=None,
+                extended_profiles=extended_profiles,
+                all_profiles=all_profiles,
+                schema_version=schema_version,
+                raw_bytes_sha256=raw_sha256,
             )
         )
 
@@ -431,6 +692,26 @@ class ModelProfileStore:
             return None
         return next(
             (profile for profile in self._user_profiles if profile.id == profile_id),
+            None,
+        )
+
+    def get_extended_profile(self, profile_id: object) -> ExtendedModelProfile | None:
+        if not self._load_completed:
+            raise ProfileContractError("model profile store has not been loaded")
+        if type(profile_id) is not str:
+            return None
+        return next(
+            (profile for profile in self._extended_profiles if profile.id == profile_id),
+            None,
+        )
+
+    def get_any_profile(self, profile_id: object) -> ModelProfile | ExtendedModelProfile | None:
+        if not self._load_completed:
+            raise ProfileContractError("model profile store has not been loaded")
+        if type(profile_id) is not str:
+            return None
+        return next(
+            (profile for profile in self._all_profiles if profile.id == profile_id),
             None,
         )
 
@@ -448,7 +729,7 @@ class ModelProfileStore:
             return self._mutation_failure("create", "store_not_loaded", "profile store has not been loaded")
         if not self._mutation_available:
             return self._mutation_failure("create", "store_unavailable", self._last_error_message)
-        if len(self._user_profiles) >= MAX_USER_PROFILES:
+        if len(self._all_profiles) >= MAX_USER_PROFILES:
             return self._mutation_failure("create", "limit_exceeded", "user profile limit exceeded")
 
         candidate_id = str(uuid.uuid4()) if profile_id is None else profile_id
@@ -463,13 +744,18 @@ class ModelProfileStore:
             )
         except ProfileContractError as error:
             return self._mutation_failure("create", "invalid_input", str(error))
-        if profile.id in {item.id for item in self._user_profiles}:
+        if profile.id in {item.id for item in self._all_profiles}:
             return self._mutation_failure("create", "duplicate_id", "model profile id is duplicated")
-        if profile.display_name in {item.display_name for item in self._user_profiles}:
+        if profile.display_name in {item.display_name for item in self._all_profiles}:
             return self._mutation_failure(
                 "create", "duplicate_display_name", "display name is duplicated"
             )
-        return self._commit_mutation("create", self._user_profiles + (profile,))
+        return self._commit_mutation(
+            "create",
+            self._all_profiles + (profile,),
+            target_schema=self._schema_version,
+            use_legacy_v1_writer=(self._schema_version == PROFILES_SCHEMA_VERSION),
+        )
 
     def update(
         self,
@@ -489,7 +775,11 @@ class ModelProfileStore:
         except ProfileContractError as error:
             return self._mutation_failure("update", "invalid_input", str(error))
         index = next(
-            (index for index, profile in enumerate(self._user_profiles) if profile.id == target_id),
+            (
+                idx
+                for idx, profile in enumerate(self._all_profiles)
+                if isinstance(profile, ModelProfile) and profile.id == target_id
+            ),
             None,
         )
         if index is None:
@@ -506,15 +796,20 @@ class ModelProfileStore:
         except ProfileContractError as error:
             return self._mutation_failure("update", "invalid_input", str(error))
         conflicting_names = {
-            profile.display_name for profile in self._user_profiles if profile.id != target_id
+            profile.display_name for profile in self._all_profiles if profile.id != target_id
         }
         if updated.display_name in conflicting_names:
             return self._mutation_failure(
                 "update", "duplicate_display_name", "display name is duplicated"
             )
-        candidate = list(self._user_profiles)
+        candidate = list(self._all_profiles)
         candidate[index] = updated
-        return self._commit_mutation("update", tuple(candidate))
+        return self._commit_mutation(
+            "update",
+            tuple(candidate),
+            target_schema=self._schema_version,
+            use_legacy_v1_writer=(self._schema_version == PROFILES_SCHEMA_VERSION),
+        )
 
     def delete(self, profile_id: str) -> ProfileMutationResult:
         if not self._load_completed:
@@ -525,10 +820,113 @@ class ModelProfileStore:
             target_id = _validate_profile_id(profile_id)
         except ProfileContractError as error:
             return self._mutation_failure("delete", "invalid_input", str(error))
-        candidate = tuple(profile for profile in self._user_profiles if profile.id != target_id)
-        if len(candidate) == len(self._user_profiles):
+        found = any(
+            isinstance(profile, ModelProfile) and profile.id == target_id
+            for profile in self._all_profiles
+        )
+        if not found:
             return self._mutation_failure("delete", "profile_not_found", "model profile was not found")
-        return self._commit_mutation("delete", candidate)
+        candidate = tuple(profile for profile in self._all_profiles if profile.id != target_id)
+        return self._commit_mutation(
+            "delete",
+            candidate,
+            target_schema=self._schema_version,
+            use_legacy_v1_writer=(self._schema_version == PROFILES_SCHEMA_VERSION),
+        )
+
+    def create_extended(
+        self,
+        profile: ExtendedModelProfile,
+    ) -> ProfileMutationResult:
+        from .extended_model_profiles import ExtendedModelProfile
+
+        if not self._load_completed:
+            return self._mutation_failure("create", "store_not_loaded", "profile store has not been loaded")
+        if not self._mutation_available:
+            return self._mutation_failure("create", "store_unavailable", self._last_error_message)
+        if len(self._all_profiles) >= MAX_USER_PROFILES:
+            return self._mutation_failure("create", "limit_exceeded", "user profile limit exceeded")
+        if not isinstance(profile, ExtendedModelProfile):
+            return self._mutation_failure(
+                "create", "invalid_input", "profile must be an ExtendedModelProfile"
+            )
+        if profile.id in {item.id for item in self._all_profiles}:
+            return self._mutation_failure("create", "duplicate_id", "model profile id is duplicated")
+        if profile.display_name in {item.display_name for item in self._all_profiles}:
+            return self._mutation_failure(
+                "create", "duplicate_display_name", "display name is duplicated"
+            )
+        return self._commit_mutation(
+            "create",
+            self._all_profiles + (profile,),
+            target_schema=PROFILES_SCHEMA_VERSION_V2,
+            use_legacy_v1_writer=False,
+        )
+
+    def update_extended(
+        self,
+        profile: ExtendedModelProfile,
+    ) -> ProfileMutationResult:
+        from .extended_model_profiles import ExtendedModelProfile
+
+        if not self._load_completed:
+            return self._mutation_failure("update", "store_not_loaded", "profile store has not been loaded")
+        if not self._mutation_available:
+            return self._mutation_failure("update", "store_unavailable", self._last_error_message)
+        if not isinstance(profile, ExtendedModelProfile):
+            return self._mutation_failure(
+                "update", "invalid_input", "profile must be an ExtendedModelProfile"
+            )
+        index = next(
+            (
+                idx
+                for idx, item in enumerate(self._all_profiles)
+                if isinstance(item, ExtendedModelProfile) and item.id == profile.id
+            ),
+            None,
+        )
+        if index is None:
+            return self._mutation_failure("update", "profile_not_found", "extended model profile was not found")
+        conflicting_names = {
+            item.display_name for item in self._all_profiles if item.id != profile.id
+        }
+        if profile.display_name in conflicting_names:
+            return self._mutation_failure(
+                "update", "duplicate_display_name", "display name is duplicated"
+            )
+        candidate = list(self._all_profiles)
+        candidate[index] = profile
+        return self._commit_mutation(
+            "update",
+            tuple(candidate),
+            target_schema=PROFILES_SCHEMA_VERSION_V2,
+            use_legacy_v1_writer=False,
+        )
+
+    def delete_extended(self, profile_id: str) -> ProfileMutationResult:
+        from .extended_model_profiles import ExtendedModelProfile
+
+        if not self._load_completed:
+            return self._mutation_failure("delete", "store_not_loaded", "profile store has not been loaded")
+        if not self._mutation_available:
+            return self._mutation_failure("delete", "store_unavailable", self._last_error_message)
+        try:
+            target_id = _validate_profile_id(profile_id)
+        except ProfileContractError as error:
+            return self._mutation_failure("delete", "invalid_input", str(error))
+        found = any(
+            isinstance(item, ExtendedModelProfile) and item.id == target_id
+            for item in self._all_profiles
+        )
+        if not found:
+            return self._mutation_failure("delete", "profile_not_found", "extended model profile was not found")
+        candidate = tuple(item for item in self._all_profiles if item.id != target_id)
+        return self._commit_mutation(
+            "delete",
+            candidate,
+            target_schema=self._schema_version,
+            use_legacy_v1_writer=False,
+        )
 
     def create_profile(self, *args: Any, **kwargs: Any) -> ProfileMutationResult:
         return self.create(*args, **kwargs)
@@ -549,8 +947,14 @@ class ModelProfileStore:
         file_exists: bool,
         error_code: str,
         error_message: str,
+        raw_bytes_sha256: str | None = None,
     ) -> ProfileLoadResult:
         self._user_profiles = ()
+        self._extended_profiles = ()
+        self._all_profiles = ()
+        self._schema_version = PROFILES_SCHEMA_VERSION
+        self._file_exists = file_exists
+        self._loaded_sha256 = raw_bytes_sha256
         self._load_completed = True
         self._mutation_available = False
         self._last_error_code = error_code
@@ -563,6 +967,10 @@ class ModelProfileStore:
                 mutation_available=False,
                 error_code=error_code,
                 error_message=error_message,
+                extended_profiles=(),
+                all_profiles=(),
+                schema_version=PROFILES_SCHEMA_VERSION,
+                raw_bytes_sha256=raw_bytes_sha256,
             )
         )
 
@@ -579,25 +987,107 @@ class ModelProfileStore:
             mutation_available=self._mutation_available,
             error_code=error_code,
             error_message=error_message or error_code,
+            extended_profiles=self._extended_profiles,
+            all_profiles=self._all_profiles,
+            schema_version=self._schema_version,
+            backup_path=None,
         )
 
     def _commit_mutation(
         self,
         operation: str,
-        candidate: tuple[ModelProfile, ...],
+        candidate_all: tuple[ModelProfile | ExtendedModelProfile, ...],
+        *,
+        target_schema: int,
+        use_legacy_v1_writer: bool,
     ) -> ProfileMutationResult:
-        error = self._write_candidate(candidate)
-        if error is not None:
-            error_code, error_message = error
-            return self._mutation_failure(operation, error_code, error_message)
-        self._user_profiles = candidate
+        legacy_profiles, extended_profiles = _split_profiles(candidate_all)
+        backup_path: Path | None = None
+
+        if use_legacy_v1_writer:
+            error = self._write_candidate(legacy_profiles)
+            if error is not None:
+                error_code, error_message = error
+                return self._mutation_failure(operation, error_code, error_message)
+            self._file_exists = True
+            try:
+                self._loaded_sha256 = compute_bytes_sha256(self._profiles_path.read_bytes())
+            except OSError:
+                self._loaded_sha256 = None
+        else:
+            try:
+                payload_bytes = _serialize_and_verify_v2_bytes(candidate_all)
+            except (_ProfileFileError, TypeError, ValueError) as error:
+                error_code, error_message = self._mark_unavailable("write_failed", str(error))
+                return self._mutation_failure(operation, error_code, error_message)
+
+            if not self._file_exists:
+                try:
+                    new_sha256 = atomic_create_new_file(
+                        self._profiles_path,
+                        payload_bytes,
+                        temp_prefix="mmd_autoliptool_profiles_",
+                    )
+                except FileAlreadyExistsError as error:
+                    error_code, error_message = self._mark_unavailable(
+                        "conflict_reload_required", str(error)
+                    )
+                    return self._mutation_failure(operation, error_code, error_message)
+                except (FileGuardError, OSError) as error:
+                    error_code, error_message = self._mark_unavailable("write_failed", str(error))
+                    return self._mutation_failure(operation, error_code, error_message)
+                self._file_exists = True
+                self._loaded_sha256 = new_sha256
+            else:
+                migration_backup_tag = (
+                    "schema1_backup"
+                    if (
+                        self._schema_version == PROFILES_SCHEMA_VERSION
+                        and target_schema == PROFILES_SCHEMA_VERSION_V2
+                    )
+                    else None
+                )
+                try:
+                    update_result = exclusive_verified_update(
+                        self._profiles_path,
+                        expected_sha256=self._loaded_sha256,
+                        build_new_bytes=lambda _current: payload_bytes,
+                        backup_tag=migration_backup_tag,
+                    )
+                except FileConflictError as error:
+                    error_code, error_message = self._mark_unavailable(
+                        "conflict_reload_required", str(error)
+                    )
+                    return self._mutation_failure(operation, error_code, error_message)
+                except FileLockedError as error:
+                    error_code, error_message = self._mark_unavailable("file_locked", str(error))
+                    return self._mutation_failure(operation, error_code, error_message)
+                except BackupVerificationError as error:
+                    error_code, error_message = self._mark_unavailable("backup_failed", str(error))
+                    return self._mutation_failure(operation, error_code, error_message)
+                except (FileGuardError, OSError) as error:
+                    error_code, error_message = self._mark_unavailable("write_failed", str(error))
+                    return self._mutation_failure(operation, error_code, error_message)
+                self._loaded_sha256 = update_result.new_sha256
+                backup_path = update_result.backup_path
+
+        self._user_profiles = legacy_profiles
+        self._extended_profiles = extended_profiles
+        self._all_profiles = candidate_all
+        self._schema_version = target_schema
+        self._last_error_code = None
+        self._last_error_message = None
         return ProfileMutationResult(
             operation=operation,
             succeeded=True,
-            user_profiles=candidate,
+            user_profiles=legacy_profiles,
             mutation_available=True,
             error_code=None,
             error_message=None,
+            extended_profiles=extended_profiles,
+            all_profiles=candidate_all,
+            schema_version=target_schema,
+            backup_path=backup_path,
         )
 
     def _write_candidate(
@@ -660,6 +1150,7 @@ __all__ = [
     "ModelProfileStoreError",
     "PROFILES_FILE_NAME",
     "PROFILES_SCHEMA_VERSION",
+    "PROFILES_SCHEMA_VERSION_V2",
     "ProfileContractError",
     "ProfileGenerationOverrides",
     "ProfileLoadResult",

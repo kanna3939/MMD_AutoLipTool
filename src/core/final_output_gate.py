@@ -5,18 +5,28 @@ from dataclasses import dataclass, replace as dataclass_replace
 from pathlib import Path
 from typing import Literal
 
+from src.core.extended_model_profiles import ExtendedProfileSnapshot
 from src.core.final_morph_closure_plan import ClosurePlan, validate_closure_plan_integrity
 from src.core.final_morph_closure_plan import closure_plan_from_json
 from src.core.final_morph_transition_plan import validate_transition_plan
 from src.core.final_output_projection import (
+    ExtendedOutputDiagnosticSummary,
+    ExtendedTargetOutputBinding,
     SharedFinalOutputContext,
     SharedOutputConsumerView,
     TransitionSharedOutputBinding,
+    compute_extended_output_binding_digest,
+    extract_logical_curve_set_from_shared_context,
     shared_output_consumer_view,
 )
 from src.core.output_diagnostics import (
     OutputDiagnosticsSnapshot,
     shared_warning_confirmation_matches,
+)
+from src.core.target_morph_projection import build_target_morph_projection
+from src.core.target_morph_validation import (
+    TargetMorphValidationResult,
+    assert_valid_target_morph_projection,
 )
 from src.vmd_writer.final_morph_closure_adapter import (
     ClosureProjection,
@@ -29,6 +39,10 @@ from src.vmd_writer.final_morph_transition_adapter import (
 from src.vmd_writer.verified_morph_output import (
     VerifiedVmdEvidence,
     validate_verified_morph_readback,
+)
+from src.vmd_writer.verified_target_morph_output import (
+    VerifiedTargetMorphVmdEvidence,
+    validate_verified_target_morph_readback,
 )
 
 
@@ -69,6 +83,7 @@ class VerifiedVmdSaveRequest:
     overwrite_authorized: bool
     expected_existing_file_identity: tuple[int | None, int | None, int | None, int] | None
     protected_paths: tuple[str, ...]
+    extended_output_binding: ExtendedTargetOutputBinding | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.job_id, bool) or not isinstance(self.job_id, int) or self.job_id <= 0:
@@ -107,6 +122,26 @@ class VerifiedVmdSaveRequest:
         object.__setattr__(self, "protected_paths", tuple(self.protected_paths))
         if any(type(path) is not str or not path for path in self.protected_paths):
             raise ValueError("protected_paths contains an invalid path")
+        if self.extended_output_binding is None:
+            if getattr(self.diagnostics_snapshot, "extended_output_summary", None) is not None:
+                raise ValueError(
+                    "diagnostics extended_output_summary requires extended_output_binding"
+                )
+        else:
+            if not isinstance(self.extended_output_binding, ExtendedTargetOutputBinding):
+                raise ValueError("extended_output_binding must be ExtendedTargetOutputBinding")
+            if self.extended_output_binding.logical_identity_digest != self.context.identity.binding_digest:
+                raise ValueError("extended_output_binding logical identity differs from context")
+            diag_summary = getattr(self.diagnostics_snapshot, "extended_output_summary", None)
+            if (
+                diag_summary is None
+                or getattr(diag_summary, "binding_digest", None)
+                != self.extended_output_binding.binding_digest
+                or diag_summary != self.extended_output_binding.diagnostic_summary
+            ):
+                raise ValueError(
+                    "diagnostics extended_output_summary differs from extended_output_binding"
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +192,9 @@ def evaluate_shared_save_gate(
     expected_application_binding_digest: str | None = None,
     expected_cleanup_input_digest: str | None = None,
     expected_cleanup_application_binding_digest: str | None = None,
+    extended_output_binding: ExtendedTargetOutputBinding | None = None,
+    expected_extended_profile_snapshot_digest: str | None = None,
+    has_uncommitted_profile_draft: bool = False,
 ) -> SharedSaveGateResult:
     """Check that one accepted B3 result is still the save target, without rebuilding it."""
     if not isinstance(context, SharedFinalOutputContext):
@@ -195,6 +233,28 @@ def evaluate_shared_save_gate(
         validate_closure_plan_integrity(plan)
     except (TypeError, ValueError):
         return _blocked("shared_closure_plan_invalid")
+    if not isinstance(has_uncommitted_profile_draft, bool):
+        return _blocked("profile_draft_uncommitted")
+    if has_uncommitted_profile_draft:
+        return _blocked("profile_draft_uncommitted")
+    diag_extended_summary = getattr(diagnostics_snapshot, "extended_output_summary", None)
+    if (
+        extended_output_binding is not None
+        or expected_extended_profile_snapshot_digest is not None
+        or diag_extended_summary is not None
+    ):
+        if (
+            not isinstance(extended_output_binding, ExtendedTargetOutputBinding)
+            or type(expected_extended_profile_snapshot_digest) is not str
+            or not expected_extended_profile_snapshot_digest
+            or extended_output_binding.profile_snapshot.digest
+            != expected_extended_profile_snapshot_digest
+            or extended_output_binding.logical_identity_digest
+            != context.identity.binding_digest
+            or diag_extended_summary is None
+            or diag_extended_summary != extended_output_binding.diagnostic_summary
+        ):
+            return _blocked("extended_output_binding_mismatch")
     cleanup_binding = context.cleanup_binding
     if cleanup_binding is not None:
         from src.core.cleanup_shared_output import (
@@ -336,6 +396,83 @@ def evaluate_shared_save_gate(
     )
 
 
+def build_and_validate_extended_output_binding(
+    context: SharedFinalOutputContext,
+    profile_snapshot: ExtendedProfileSnapshot,
+) -> ExtendedTargetOutputBinding:
+    """Run Stage 1 logical revalidation, Stage 2 B2 projection, and B3 independent validation."""
+    if not isinstance(profile_snapshot, ExtendedProfileSnapshot):
+        raise ValueError("profile_snapshot must be ExtendedProfileSnapshot")
+    final_projection, _consumer_view = _project_shared_output_context_and_view(context)
+    curve_input = extract_logical_curve_set_from_shared_context(
+        context, final_projection
+    )
+    projection = build_target_morph_projection(curve_input, profile_snapshot)
+    validation_result = assert_valid_target_morph_projection(
+        projection, curve_input, profile_snapshot
+    )
+    binding_digest = compute_extended_output_binding_digest(
+        logical_identity_digest=context.identity.binding_digest,
+        profile_snapshot_digest=profile_snapshot.digest,
+        projection_digest=projection.projection_digest,
+        numeric_policy_id=projection.numeric_policy_id,
+        curve_policy_id=projection.curve_policy_id,
+    )
+    diagnostic_summary = ExtendedOutputDiagnosticSummary(
+        profile_id=profile_snapshot.profile_id,
+        profile_snapshot_digest=profile_snapshot.digest,
+        projection_digest=projection.projection_digest,
+        binding_digest=binding_digest,
+        numeric_policy_id=projection.numeric_policy_id,
+        curve_policy_id=projection.curve_policy_id,
+        owned_target_morph_count=len(projection.owned_target_morphs),
+        record_count=len(projection.wire_points),
+    )
+    return ExtendedTargetOutputBinding(
+        logical_identity_digest=context.identity.binding_digest,
+        profile_snapshot=profile_snapshot,
+        curve_input=curve_input,
+        projection=projection,
+        validation_result=validation_result,
+        binding_digest=binding_digest,
+        diagnostic_summary=diagnostic_summary,
+    )
+
+
+def revalidate_extended_output_binding(
+    context: SharedFinalOutputContext,
+    binding: ExtendedTargetOutputBinding,
+    *,
+    final_projection: ClosureProjection | None = None,
+) -> TargetMorphValidationResult:
+    """Revalidate logical curve extraction, binding digest, and B3 independent checks."""
+    if not isinstance(binding, ExtendedTargetOutputBinding):
+        raise ValueError("binding must be ExtendedTargetOutputBinding")
+    if final_projection is None:
+        final_projection, _consumer_view = _project_shared_output_context_and_view(context)
+    if binding.logical_identity_digest != context.identity.binding_digest:
+        raise ValueError("extended output binding logical identity differs from context")
+    expected_curve_input = extract_logical_curve_set_from_shared_context(
+        context, final_projection
+    )
+    if binding.curve_input != expected_curve_input:
+        raise ValueError("extended output binding curve_input differs from shared context")
+    expected_digest = compute_extended_output_binding_digest(
+        logical_identity_digest=binding.logical_identity_digest,
+        profile_snapshot_digest=binding.profile_snapshot.digest,
+        projection_digest=binding.projection.projection_digest,
+        numeric_policy_id=binding.projection.numeric_policy_id,
+        curve_policy_id=binding.projection.curve_policy_id,
+    )
+    if binding.binding_digest != expected_digest:
+        raise ValueError("extended output binding digest mismatch")
+    return assert_valid_target_morph_projection(
+        binding.projection,
+        expected_curve_input,
+        binding.profile_snapshot,
+    )
+
+
 def validate_shared_save_request(request: VerifiedVmdSaveRequest) -> ClosureProjection:
     """Perform the worker-side independent producer validation before any temp write."""
     if not isinstance(request, VerifiedVmdSaveRequest):
@@ -343,7 +480,14 @@ def validate_shared_save_request(request: VerifiedVmdSaveRequest) -> ClosureProj
     plan = request.context.candidate.plan
     if not isinstance(plan, ClosurePlan):
         raise ValueError("verified VMD save request has no closure plan")
-    return project_shared_output_context(request.context)
+    projection = project_shared_output_context(request.context)
+    if request.extended_output_binding is not None:
+        revalidate_extended_output_binding(
+            request.context,
+            request.extended_output_binding,
+            final_projection=projection,
+        )
+    return projection
 
 
 def _project_shared_output_context_and_view(
@@ -540,12 +684,36 @@ def validate_shared_output_readback(
     return evidence
 
 
+def validate_shared_target_morph_readback(
+    context: SharedFinalOutputContext,
+    output_path: str | Path,
+    binding: ExtendedTargetOutputBinding,
+    *,
+    model_name: str,
+) -> VerifiedTargetMorphVmdEvidence:
+    """Revalidate Stage 1/2 binding and perform Stage 3 independent multi-target readback."""
+    final_projection, _consumer_view = _project_shared_output_context_and_view(context)
+    revalidate_extended_output_binding(
+        context,
+        binding,
+        final_projection=final_projection,
+    )
+    return validate_verified_target_morph_readback(
+        output_path,
+        binding,
+        model_name=model_name,
+    )
+
+
 __all__ = [
     "SaveCommitLease",
     "SharedSaveGateResult",
     "VerifiedVmdSaveRequest",
+    "build_and_validate_extended_output_binding",
     "evaluate_shared_save_gate",
     "project_shared_output_context",
+    "revalidate_extended_output_binding",
     "validate_shared_save_request",
     "validate_shared_output_readback",
+    "validate_shared_target_morph_readback",
 ]

@@ -19,8 +19,11 @@ from src.core.diagnostic_report import (
 from src.core.ffmpeg_runner import run_ffmpeg_mmd_wav_cancellable
 from src.core.final_output_gate import (
     project_shared_output_context,
+    revalidate_extended_output_binding,
     validate_shared_output_readback,
+    validate_shared_target_morph_readback,
 )
+from src.core.target_morph_validation import TargetMorphValidationError
 from src.core.mmd_wav_export import (
     MMD_WAV_SPEC,
     MmdWavExportResult,
@@ -39,6 +42,10 @@ from src.vmd_writer.verified_morph_output import (
     VerifiedMorphOutputError,
     validate_verified_morph_readback,
     write_verified_morph_vmd,
+)
+from src.vmd_writer.verified_target_morph_output import (
+    VerifiedTargetMorphOutputError,
+    write_verified_target_morph_vmd,
 )
 
 
@@ -98,6 +105,73 @@ def _generate_and_validate_vmd(
                 "vmd_write_failed",
                 "the shared final output context is unavailable.",
             )
+        if state.extended_output_binding is not None:
+            try:
+                projection = project_shared_output_context(shared)
+                if projection != shared.projection:
+                    _raise_delivery_error(
+                        "vmd_validation_failed",
+                        "the captured shared wire projection changed.",
+                    )
+                revalidate_extended_output_binding(
+                    shared,
+                    state.extended_output_binding,
+                    final_projection=projection,
+                )
+            except DeliveryContractError:
+                raise
+            except (TargetMorphValidationError, ValueError, TypeError) as error:
+                _raise_if_cancelled_after_error(cancel_token, error)
+                _raise_delivery_error(
+                    "vmd_validation_failed",
+                    "the extended target morph binding failed independent validation.",
+                    error,
+                )
+            except Exception as error:
+                _raise_if_cancelled_after_error(cancel_token, error)
+                _raise_delivery_error(
+                    "vmd_validation_failed",
+                    "the extended target morph binding could not be validated.",
+                    error,
+                )
+            try:
+                write_verified_target_morph_vmd(
+                    output_path,
+                    state.extended_output_binding.projection,
+                    model_name=state.writer_parameters.vmd_model_name,
+                )
+            except DeliveryContractError:
+                raise
+            except Exception as error:
+                _raise_if_cancelled_after_error(cancel_token, error)
+                _raise_delivery_error(
+                    "vmd_write_failed",
+                    "the shared delivery target morph VMD could not be generated.",
+                    error,
+                )
+            _ensure_not_cancelled(cancel_token)
+            try:
+                evidence = validate_shared_target_morph_readback(
+                    shared,
+                    output_path,
+                    state.extended_output_binding,
+                    model_name=state.writer_parameters.vmd_model_name,
+                )
+                if not evidence.closure_verified:
+                    raise VerifiedTargetMorphOutputError(
+                        "wire closure evidence is incomplete"
+                    )
+                cancel_token.capture_artifact_seal("vmd", output_path)
+            except Exception as error:
+                _raise_if_cancelled_after_error(cancel_token, error)
+                _raise_delivery_error(
+                    "vmd_validation_failed",
+                    "the shared delivery target morph VMD did not pass independent readback.",
+                    error,
+                )
+            _ensure_not_cancelled(cancel_token)
+            return
+
         try:
             projection = project_shared_output_context(shared)
             if projection != shared.projection:
@@ -461,13 +535,25 @@ def _validate_shared_delivery_before_commit(
         projection = project_shared_output_context(shared)
         if projection != shared.projection:
             raise VerifiedMorphOutputError("shared projection changed before commit")
-        evidence = validate_shared_output_readback(
-            shared,
-            paths["vmd"],
-            model_name=state.writer_parameters.vmd_model_name,
-        )
-        if not evidence.closure_verified:
-            raise VerifiedMorphOutputError("wire closure evidence is incomplete")
+        if state.extended_output_binding is not None:
+            evidence = validate_shared_target_morph_readback(
+                shared,
+                paths["vmd"],
+                state.extended_output_binding,
+                model_name=state.writer_parameters.vmd_model_name,
+            )
+            if not evidence.closure_verified:
+                raise VerifiedTargetMorphOutputError(
+                    "wire closure evidence is incomplete"
+                )
+        else:
+            evidence = validate_shared_output_readback(
+                shared,
+                paths["vmd"],
+                model_name=state.writer_parameters.vmd_model_name,
+            )
+            if not evidence.closure_verified:
+                raise VerifiedMorphOutputError("wire closure evidence is incomplete")
 
         source_before = capture_source_audio_identity(state.audio_probe.source_path)
         if source_before != state.source_identity:

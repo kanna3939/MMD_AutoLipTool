@@ -14,7 +14,10 @@ from typing import Any, Callable, Literal, Sequence
 
 from src.core.audio_probe import AudioProbeResult
 from src.core.effective_shape_plan import EffectiveShapePlan
-from src.core.final_output_projection import SharedFinalOutputContext
+from src.core.final_output_projection import (
+    ExtendedTargetOutputBinding,
+    SharedFinalOutputContext,
+)
 from src.core.mmd_wav_export import MMD_WAV_SPEC, MmdWavSpec
 from src.core.morph_name_sets import (
     JAPANESE_OUTPUT_NAMES,
@@ -241,6 +244,8 @@ class DeliveryCurrentState:
     expected_application_binding_digest: str | None = None
     expected_cleanup_input_digest: str | None = None
     expected_cleanup_application_binding_digest: str | None = None
+    extended_output_binding: ExtendedTargetOutputBinding | None = None
+    expected_extended_profile_snapshot_digest: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.effective_shape_plan, EffectiveShapePlan):
@@ -258,6 +263,9 @@ class DeliveryCurrentState:
                 or self.expected_application_binding_digest is not None
                 or self.expected_cleanup_input_digest is not None
                 or self.expected_cleanup_application_binding_digest is not None
+                or self.extended_output_binding is not None
+                or self.expected_extended_profile_snapshot_digest is not None
+                or getattr(self.diagnostics_snapshot, "extended_output_summary", None) is not None
             ):
                 raise ValueError("legacy delivery cannot carry shared binding digests")
         elif self.shared_final_output_context.transition_binding is None:
@@ -305,6 +313,31 @@ class DeliveryCurrentState:
                 or self.diagnostics_snapshot.cleanup_summary != cleanup_binding.summary
             ):
                 raise ValueError("shared delivery cleanup binding is stale")
+            diag_extended_summary = getattr(
+                self.diagnostics_snapshot, "extended_output_summary", None
+            )
+            if (
+                self.extended_output_binding is not None
+                or self.expected_extended_profile_snapshot_digest is not None
+                or diag_extended_summary is not None
+            ):
+                if (
+                    not isinstance(
+                        self.extended_output_binding, ExtendedTargetOutputBinding
+                    )
+                    or type(self.expected_extended_profile_snapshot_digest) is not str
+                    or not self.expected_extended_profile_snapshot_digest
+                    or self.extended_output_binding.profile_snapshot.digest
+                    != self.expected_extended_profile_snapshot_digest
+                    or self.extended_output_binding.logical_identity_digest
+                    != self.shared_final_output_context.identity.binding_digest
+                    or diag_extended_summary is None
+                    or diag_extended_summary
+                    != self.extended_output_binding.diagnostic_summary
+                ):
+                    raise ValueError(
+                        "shared delivery extended output binding is stale or inconsistent"
+                    )
         if not isinstance(self.diagnostics_snapshot, OutputDiagnosticsSnapshot):
             raise ValueError(
                 "diagnostics_snapshot must be OutputDiagnosticsSnapshot"
@@ -583,10 +616,16 @@ def evaluate_delivery_start_gate(
     expected_application_binding_digest: str | None = None,
     expected_cleanup_input_digest: str | None = None,
     expected_cleanup_application_binding_digest: str | None = None,
+    extended_output_binding: ExtendedTargetOutputBinding | None = None,
+    expected_extended_profile_snapshot_digest: str | None = None,
+    has_uncommitted_profile_draft: bool = False,
 ) -> DeliveryStartGateResult:
     """Evaluate the pure, fail-closed B1 start contract."""
     blocking_codes: list[str] = []
     snapshot_is_valid = isinstance(diagnostics_snapshot, OutputDiagnosticsSnapshot)
+
+    if not isinstance(has_uncommitted_profile_draft, bool) or has_uncommitted_profile_draft:
+        blocking_codes.append("profile_draft_uncommitted")
 
     if projection_kind not in {"legacy_effective", "shared_final_output"}:
         blocking_codes.append("delivery_projection_kind_invalid")
@@ -598,6 +637,12 @@ def evaluate_delivery_start_gate(
             or expected_application_binding_digest is not None
             or expected_cleanup_input_digest is not None
             or expected_cleanup_application_binding_digest is not None
+            or extended_output_binding is not None
+            or expected_extended_profile_snapshot_digest is not None
+            or (
+                snapshot_is_valid
+                and getattr(diagnostics_snapshot, "extended_output_summary", None) is not None
+            )
         ):
             blocking_codes.append("delivery_projection_context_mismatch")
     elif (
@@ -660,6 +705,32 @@ def evaluate_delivery_start_gate(
         )
     ):
         blocking_codes.append("delivery_shared_output_unavailable")
+
+    if projection_kind == "shared_final_output":
+        diag_extended_summary = (
+            getattr(diagnostics_snapshot, "extended_output_summary", None)
+            if snapshot_is_valid
+            else None
+        )
+        if (
+            extended_output_binding is not None
+            or expected_extended_profile_snapshot_digest is not None
+            or diag_extended_summary is not None
+        ):
+            if (
+                not isinstance(shared_final_output_context, SharedFinalOutputContext)
+                or not snapshot_is_valid
+                or not isinstance(extended_output_binding, ExtendedTargetOutputBinding)
+                or type(expected_extended_profile_snapshot_digest) is not str
+                or not expected_extended_profile_snapshot_digest
+                or extended_output_binding.profile_snapshot.digest
+                != expected_extended_profile_snapshot_digest
+                or extended_output_binding.logical_identity_digest
+                != shared_final_output_context.identity.binding_digest
+                or diag_extended_summary is None
+                or diag_extended_summary != extended_output_binding.diagnostic_summary
+            ):
+                blocking_codes.append("extended_output_binding_mismatch")
 
     if application_busy or (
         snapshot_is_valid
@@ -799,6 +870,8 @@ def evaluate_delivery_start_gate(
             expected_application_binding_digest=expected_application_binding_digest,
             expected_cleanup_input_digest=expected_cleanup_input_digest,
             expected_cleanup_application_binding_digest=expected_cleanup_application_binding_digest,
+            extended_output_binding=extended_output_binding,
+            expected_extended_profile_snapshot_digest=expected_extended_profile_snapshot_digest,
         )
     except (TypeError, ValueError, DeliveryContractError):
         return _blocked_result(

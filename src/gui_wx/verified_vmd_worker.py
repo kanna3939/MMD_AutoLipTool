@@ -7,6 +7,7 @@ from typing import Callable
 import wx
 
 from src.core.final_output_gate import (
+    ExtendedTargetOutputBinding,
     SharedSaveGateResult,
     VerifiedVmdSaveRequest,
     evaluate_shared_save_gate,
@@ -31,6 +32,8 @@ class VerifiedVmdSaveGateInputs:
     expected_application_binding_digest: str | None
     expected_cleanup_input_digest: str | None
     expected_cleanup_application_binding_digest: str | None
+    extended_output_binding: ExtendedTargetOutputBinding | None = None
+    expected_extended_profile_snapshot_digest: str | None = None
 
     def evaluate(self, request: VerifiedVmdSaveRequest) -> SharedSaveGateResult:
         return evaluate_shared_save_gate(
@@ -45,6 +48,14 @@ class VerifiedVmdSaveGateInputs:
             expected_cleanup_input_digest=self.expected_cleanup_input_digest,
             expected_cleanup_application_binding_digest=(
                 self.expected_cleanup_application_binding_digest
+            ),
+            extended_output_binding=(
+                request.extended_output_binding
+                if request.extended_output_binding is not None
+                else self.extended_output_binding
+            ),
+            expected_extended_profile_snapshot_digest=(
+                self.expected_extended_profile_snapshot_digest
             ),
         )
 

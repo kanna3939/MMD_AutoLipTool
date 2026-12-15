@@ -1,8 +1,15 @@
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Literal
 
 import wx
 
+from gui_wx.extended_profile_editor_dialog import (
+    ExtendedProfileDraftModel,
+    ExtendedProfileEditorDialog,
+    PREVIEW_LOGICAL_VOWEL_NOTICE,
+    format_application_g_source_label,
+)
 from gui_wx.output_diagnostics_adapter import format_output_diagnostics_info
 from gui_wx.playback_context import (
     PlaybackInfoContext,
@@ -15,8 +22,9 @@ from gui_wx.selected_event_editor import (
     SelectedEventEditorState,
 )
 from src.core import OutputDiagnosticsSnapshot
+from src.core.extended_model_profiles import ExtendedModelProfile
 from src.core.generation_presets import GenerationSettings
-from src.core.model_profiles import ProfileGenerationOverrides
+from src.core.model_profiles import ModelProfile, ProfileGenerationOverrides
 from src.core.morph_name_sets import (
     JAPANESE_MORPH_NAME_SET_ID,
     JAPANESE_OUTPUT_NAMES,
@@ -198,25 +206,36 @@ class ModelProfilePresetOption:
 class ModelProfilePanelItem:
     id: str
     display_name: str
-    morph_name_set_id: str
+    morph_name_set_id: str | None
     morph_name_set_display_name: str
-    output_names: tuple[str, str, str, str, str]
+    output_names: tuple[str, ...]
     morph_upper_limit: float | None
     generation_overrides: ProfileGenerationOverrides
     default_preset_id: str
     default_preset_display_name: str | None
     default_preset_available: bool
+    profile_kind: Literal["legacy", "extended"] = "legacy"
+    extended_profile: ExtendedModelProfile | None = None
+    target_morph_summary: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id:
             raise ValueError("model profile id must be a non-empty string")
         if not isinstance(self.display_name, str) or not self.display_name:
             raise ValueError("model profile display_name must be a non-empty string")
+        if self.profile_kind not in ("legacy", "extended"):
+            raise ValueError("profile_kind must be 'legacy' or 'extended'")
         output_names = tuple(self.output_names)
-        if len(output_names) != 5 or any(
-            not isinstance(name, str) or not name for name in output_names
-        ):
-            raise ValueError("output_names must contain five non-empty strings")
+        if self.profile_kind == "legacy":
+            if not isinstance(self.morph_name_set_id, str) or not self.morph_name_set_id:
+                raise ValueError("legacy model profile requires morph_name_set_id")
+            if len(output_names) != 5 or any(
+                not isinstance(name, str) or not name for name in output_names
+            ):
+                raise ValueError("output_names must contain five non-empty strings")
+        else:
+            if not isinstance(self.extended_profile, ExtendedModelProfile):
+                raise ValueError("extended model profile item requires extended_profile")
         object.__setattr__(self, "output_names", output_names)
         if not isinstance(self.generation_overrides, ProfileGenerationOverrides):
             raise ValueError("generation_overrides must be ProfileGenerationOverrides")
@@ -249,6 +268,15 @@ class ModelProfilePanelState:
     load_error_message: str | None = None
     busy: bool = False
     panel_revision: int = 0
+    application_morph_upper_limit: float = 0.9
+    application_morph_upper_limit_source: str = "default"
+    save_blocked: bool = False
+    save_blocked_reason: str | None = None
+    ini_status: str = "ok"
+    ini_backup_dir_hint: str = ""
+    active_profile_kind: Literal["none", "legacy", "extended"] = "none"
+    active_target_morph_summary: str = ""
+    draft_active: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "items", tuple(self.items))
@@ -371,6 +399,54 @@ class ModelProfileDeleteRequest:
             raise ValueError("profile_id must be a non-empty string")
         _require_revision(self.expected_panel_revision, "expected_panel_revision")
         _require_revision(self.expected_editor_revision, "expected_editor_revision")
+
+
+@dataclass(frozen=True)
+class ExtendedModelProfileCreateRequest:
+    profile: ExtendedModelProfile
+    expected_panel_revision: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.profile, ExtendedModelProfile):
+            raise ValueError("profile must be ExtendedModelProfile")
+        _require_revision(self.expected_panel_revision, "expected_panel_revision")
+
+
+@dataclass(frozen=True)
+class ExtendedModelProfileUpdateRequest:
+    profile_id: str
+    profile: ExtendedModelProfile
+    expected_panel_revision: int
+    expected_editor_revision: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.profile_id, str) or not self.profile_id:
+            raise ValueError("profile_id must be a non-empty string")
+        if not isinstance(self.profile, ExtendedModelProfile):
+            raise ValueError("profile must be ExtendedModelProfile")
+        _require_revision(self.expected_panel_revision, "expected_panel_revision")
+        _require_revision(self.expected_editor_revision, "expected_editor_revision")
+
+
+@dataclass(frozen=True)
+class IniRecoveryActionRequest:
+    action: Literal[
+        "select_no_profile",
+        "reload_settings",
+        "recreate_ini_with_backup",
+        "clear_unresolved_profile",
+    ]
+    expected_panel_revision: int
+
+    def __post_init__(self) -> None:
+        if self.action not in (
+            "select_no_profile",
+            "reload_settings",
+            "recreate_ini_with_backup",
+            "clear_unresolved_profile",
+        ):
+            raise ValueError(f"unsupported recovery action: {self.action!r}")
+        _require_revision(self.expected_panel_revision, "expected_panel_revision")
 
 
 @dataclass(frozen=True)
@@ -1114,7 +1190,37 @@ class RightPane(wx.Panel):
         self.on_model_profile_create_callback = None
         self.on_model_profile_update_callback = None
         self.on_model_profile_delete_callback = None
+        self.on_create_extended_profile = None
+        self.on_update_extended_profile = None
+        self.on_ini_recovery_action = None
+        self.on_profile_draft_state_changed = None
         sizer = wx.BoxSizer(wx.VERTICAL)
+        self.panel_ini_recovery = wx.Panel(self.panel_model_profile)
+        recovery_sizer = wx.BoxSizer(wx.VERTICAL)
+        self.st_ini_recovery_message = wx.StaticText(self.panel_ini_recovery, label="")
+        self.st_ini_recovery_message.SetMinSize((1, -1))
+        recovery_sizer.Add(self.st_ini_recovery_message, 0, wx.ALL | wx.EXPAND, 4)
+        recovery_btn_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        self.btn_recovery_select_no_profile = ThemeButton(
+            self.panel_ini_recovery, label="プロファイルなしを選択"
+        )
+        self.btn_recovery_reload = ThemeButton(
+            self.panel_ini_recovery, label="元設定を再読込"
+        )
+        self.btn_recovery_recreate_ini = ThemeButton(
+            self.panel_ini_recovery, label="バックアップを作成して設定を再作成"
+        )
+        self.btn_recovery_clear_profile = ThemeButton(
+            self.panel_ini_recovery, label="プロファイルを明示解除"
+        )
+        recovery_btn_sizer.Add(self.btn_recovery_select_no_profile, 0, wx.RIGHT, 4)
+        recovery_btn_sizer.Add(self.btn_recovery_reload, 0, wx.RIGHT, 4)
+        recovery_btn_sizer.Add(self.btn_recovery_recreate_ini, 0, wx.RIGHT, 4)
+        recovery_btn_sizer.Add(self.btn_recovery_clear_profile, 0)
+        recovery_sizer.Add(recovery_btn_sizer, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 4)
+        self.panel_ini_recovery.SetSizer(recovery_sizer)
+        self.panel_ini_recovery.Hide()
+        sizer.Add(self.panel_ini_recovery, 0, wx.ALL | wx.EXPAND, 5)
         self.st_model_profile_active = wx.StaticText(
             self.panel_model_profile,
             label="現在: プロファイルなし（日本語5母音）",
@@ -1188,6 +1294,34 @@ class RightPane(wx.Panel):
             wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND,
             5,
         )
+        extended_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        self.btn_create_extended_model_profile = ThemeButton(
+            self.panel_model_profile,
+            label="拡張プロファイル作成",
+        )
+        self.btn_duplicate_as_extended_profile = ThemeButton(
+            self.panel_model_profile,
+            label="拡張へ複製",
+        )
+        extended_sizer.Add(self.btn_create_extended_model_profile, 1, wx.RIGHT, 3)
+        extended_sizer.Add(self.btn_duplicate_as_extended_profile, 1, wx.LEFT, 3)
+        sizer.Add(
+            extended_sizer,
+            0,
+            wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND,
+            5,
+        )
+        self.st_model_profile_preview_notice = wx.StaticText(
+            self.panel_model_profile,
+            label=PREVIEW_LOGICAL_VOWEL_NOTICE,
+        )
+        self.st_model_profile_preview_notice.SetMinSize((1, -1))
+        sizer.Add(
+            self.st_model_profile_preview_notice,
+            0,
+            wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND,
+            5,
+        )
         self.st_model_profile_notice = wx.StaticText(
             self.panel_model_profile,
             label="",
@@ -1209,6 +1343,24 @@ class RightPane(wx.Panel):
         self.btn_create_model_profile.Bind(wx.EVT_BUTTON, self._on_create_model_profile)
         self.btn_update_model_profile.Bind(wx.EVT_BUTTON, self._on_update_model_profile)
         self.btn_delete_model_profile.Bind(wx.EVT_BUTTON, self._on_delete_model_profile)
+        self.btn_create_extended_model_profile.Bind(
+            wx.EVT_BUTTON, self._on_create_extended_model_profile
+        )
+        self.btn_duplicate_as_extended_profile.Bind(
+            wx.EVT_BUTTON, self._on_duplicate_as_extended_model_profile
+        )
+        self.btn_recovery_select_no_profile.Bind(
+            wx.EVT_BUTTON, lambda evt: self._on_ini_recovery_action(evt, "select_no_profile")
+        )
+        self.btn_recovery_reload.Bind(
+            wx.EVT_BUTTON, lambda evt: self._on_ini_recovery_action(evt, "reload_settings")
+        )
+        self.btn_recovery_recreate_ini.Bind(
+            wx.EVT_BUTTON, lambda evt: self._on_ini_recovery_action(evt, "recreate_ini_with_backup")
+        )
+        self.btn_recovery_clear_profile.Bind(
+            wx.EVT_BUTTON, lambda evt: self._on_ini_recovery_action(evt, "clear_unresolved_profile")
+        )
         self.choice_model_profile.Bind(wx.EVT_CHOICE, self._on_select_model_profile)
 
     def _init_whisper_model_tab(self):
@@ -2803,7 +2955,8 @@ class RightPane(wx.Panel):
         labels = ["プロファイルなし（日本語5母音）"]
         ids: list[str | None] = [None]
         for item in state.items:
-            labels.append(item.display_name)
+            kind_prefix = "[拡張]" if item.profile_kind == "extended" else "[旧]"
+            labels.append(f"{kind_prefix} {item.display_name}")
             ids.append(item.id)
         self._suppress_model_profile_events = True
         try:
@@ -2820,15 +2973,25 @@ class RightPane(wx.Panel):
             self.st_model_profile_active.SetLabel(f"現在: {active_name}")
             baseline_name = state.active_baseline_preset_display_name or "なし / Custom"
             self.st_model_profile_baseline.SetLabel(f"基準プリセット: {baseline_name}")
-            self.st_model_profile_morph.SetLabel(
-                "モーフ名セット: "
-                f"{state.active_morph_name_set_display_name}（"
-                f"{' / '.join(state.active_output_names)}）"
-            )
+            if state.active_profile_kind == "extended":
+                summary = state.active_target_morph_summary or "カスタム実モーフ変換"
+                self.st_model_profile_morph.SetLabel(
+                    f"実モーフ変換（出力時適用）: {summary}"
+                )
+            else:
+                self.st_model_profile_morph.SetLabel(
+                    "モーフ名セット: "
+                    f"{state.active_morph_name_set_display_name}（"
+                    f"{' / '.join(state.active_output_names)}）"
+                )
             settings = state.active_generation_settings
+            g_source_label = format_application_g_source_label(
+                state.application_morph_upper_limit_source
+            )
             self.st_model_profile_values.SetLabel(
                 "解決値: "
                 f"モーフ最大値 {state.active_morph_upper_limit:.2f} / "
+                f"基準G {state.application_morph_upper_limit:.2f}({g_source_label}) / "
                 f"開口保持 {settings.closing_hold_frames}f / "
                 f"閉口スムース {settings.closing_softness_frames}f / "
                 f"長音 {settings.long_vowel_mode}"
@@ -2861,11 +3024,21 @@ class RightPane(wx.Panel):
                     f"スムース {'継承' if overrides.closing_softness_frames is None else f'上書き: {overrides.closing_softness_frames}f'} / "
                     f"長音 {'継承' if overrides.long_vowel_mode is None else f'上書き: {overrides.long_vowel_mode}'}"
                 )
-                self.st_model_profile_selected.SetLabel(
-                    "選択値: "
-                    f"{selected_item.display_name} / 基準 {preset_text} / "
-                    f"{selected_item.morph_name_set_display_name} / {override_text}"
-                )
+                if selected_item.profile_kind == "extended":
+                    kind_info = selected_item.target_morph_summary or "拡張実モーフ構成"
+                    self.st_model_profile_selected.SetLabel(
+                        "選択値: "
+                        f"[拡張] {selected_item.display_name} / 基準 {preset_text} / "
+                        f"{kind_info} / {override_text}"
+                    )
+                else:
+                    self.st_model_profile_selected.SetLabel(
+                        "選択値: "
+                        f"[旧] {selected_item.display_name} / 基準 {preset_text} / "
+                        f"{selected_item.morph_name_set_display_name} / {override_text}"
+                    )
+
+            self._update_ini_recovery_banner(state)
 
             if state.load_error_code:
                 self._model_profile_notice = (
@@ -2891,7 +3064,14 @@ class RightPane(wx.Panel):
             )
             self.btn_create_model_profile.Enable(not busy and state.mutation_available)
             self.btn_update_model_profile.Enable(
-                not busy and state.mutation_available and selected_is_user
+                not busy
+                and state.mutation_available
+                and selected_is_user
+                and not (
+                    selected_item is not None
+                    and selected_item.profile_kind == "extended"
+                    and selected_is_active
+                )
             )
             self.btn_delete_model_profile.Enable(
                 not busy
@@ -2899,37 +3079,76 @@ class RightPane(wx.Panel):
                 and selected_is_user
                 and not selected_is_active
             )
+            self.btn_create_extended_model_profile.Enable(not busy and state.mutation_available)
+            self.btn_duplicate_as_extended_profile.Enable(
+                not busy
+                and state.mutation_available
+                and selected_item is not None
+                and selected_item.profile_kind == "legacy"
+            )
         finally:
             self._suppress_model_profile_events = False
+        self.panel_model_profile.Layout()
         self._update_wrap()
+
+    def _update_ini_recovery_banner(self, state: ModelProfilePanelState) -> None:
+        show_banner = state.ini_status != "ok" or state.save_blocked
+        if not show_banner:
+            self.panel_ini_recovery.Hide()
+            return
+
+        if state.ini_status == "missing":
+            msg = (
+                "設定ファイルが見つかりません（初回起動を含む）。"
+                "使用するプロファイル（またはプロファイルなし）を明示選択して設定を保存するまで VMD 保存は制限されます。"
+            )
+            self.btn_recovery_select_no_profile.Show()
+            self.btn_recovery_reload.Hide()
+            self.btn_recovery_recreate_ini.Hide()
+            self.btn_recovery_clear_profile.Hide()
+        elif state.ini_status == "unreadable":
+            msg = (
+                "既存の設定ファイルを読み込めません。"
+                "元ファイルを修復して再読込するか、バックアップ先を確認のうえ設定を再作成してください。"
+            )
+            self.btn_recovery_select_no_profile.Hide()
+            self.btn_recovery_reload.Show()
+            self.btn_recovery_recreate_ini.Show()
+            self.btn_recovery_clear_profile.Hide()
+        elif state.ini_status == "invalid_identity":
+            msg = (
+                "設定ファイル内のプロファイル指定が不正です（他の設定は保持されます）。"
+                "プロファイルを明示選択して修復してください。"
+            )
+            self.btn_recovery_select_no_profile.Show()
+            self.btn_recovery_reload.Show()
+            self.btn_recovery_recreate_ini.Hide()
+            self.btn_recovery_clear_profile.Hide()
+        else:
+            reason = f" ({state.save_blocked_reason})" if state.save_blocked_reason else ""
+            msg = (
+                f"選択中のプロファイルを解決できないため VMD 保存を制限しています{reason}"
+                "（選択意図は保持されています）。再読込または明示解除を行ってください。"
+            )
+            self.btn_recovery_select_no_profile.Hide()
+            self.btn_recovery_reload.Show()
+            self.btn_recovery_recreate_ini.Hide()
+            self.btn_recovery_clear_profile.Show()
+
+        self.st_ini_recovery_message.SetLabel(msg)
+        for btn in (
+            self.btn_recovery_select_no_profile,
+            self.btn_recovery_reload,
+            self.btn_recovery_recreate_ini,
+            self.btn_recovery_clear_profile,
+        ):
+            btn.Enable(not state.busy)
+        self.panel_ini_recovery.Show()
+        self.panel_ini_recovery.Layout()
 
     def set_model_profile_panel_busy(self, busy: bool) -> None:
         state = self._model_profile_panel_state
-        self.set_model_profile_panel_state(
-            ModelProfilePanelState(
-                items=state.items,
-                preset_options=state.preset_options,
-                selected_profile_id=state.selected_profile_id,
-                active_profile_id=state.active_profile_id,
-                active_profile_display_name=state.active_profile_display_name,
-                active_preset_id=state.active_preset_id,
-                active_preset_display_name=state.active_preset_display_name,
-                active_baseline_preset_id=state.active_baseline_preset_id,
-                active_baseline_preset_display_name=state.active_baseline_preset_display_name,
-                active_morph_name_set_id=state.active_morph_name_set_id,
-                active_morph_name_set_display_name=state.active_morph_name_set_display_name,
-                active_output_names=state.active_output_names,
-                active_generation_settings=state.active_generation_settings,
-                active_morph_upper_limit=state.active_morph_upper_limit,
-                resolution_status=state.resolution_status,
-                resolution_reason=state.resolution_reason,
-                mutation_available=state.mutation_available,
-                load_error_code=state.load_error_code,
-                load_error_message=state.load_error_message,
-                busy=busy,
-                panel_revision=state.panel_revision,
-            )
-        )
+        self.set_model_profile_panel_state(replace(state, busy=busy))
 
     def refresh_model_profile_styles(self) -> None:
         palette = ThemeManager.get_palette()
@@ -2939,6 +3158,10 @@ class RightPane(wx.Panel):
         self.st_model_profile_morph.SetForegroundColour(palette.muted_text)
         self.st_model_profile_values.SetForegroundColour(palette.text_fg)
         self.st_model_profile_selected.SetForegroundColour(palette.text_fg)
+        if hasattr(self, "st_model_profile_preview_notice"):
+            self.st_model_profile_preview_notice.SetForegroundColour(palette.muted_text)
+        if hasattr(self, "st_ini_recovery_message"):
+            self.st_ini_recovery_message.SetForegroundColour(palette.attention_text)
 
     def _on_select_model_profile(self, event) -> None:
         event.Skip()
@@ -3196,6 +3419,16 @@ class RightPane(wx.Panel):
         item = self._selected_model_profile_item()
         if state.busy or not state.mutation_available or item is None:
             return
+        if item.profile_kind == "extended" and item.extended_profile is not None:
+            self._open_extended_profile_editor(
+                title="拡張モデルプロファイルを編集",
+                draft=ExtendedProfileDraftModel.from_extended_profile(item.extended_profile),
+                profile_id=item.id,
+                is_update=True,
+                active_locked=item.id == state.active_profile_id,
+            )
+            return
+        assert item.morph_name_set_id is not None
         values = self._show_model_profile_dialog(
             title="モデルプロファイルを更新",
             initial_values=ModelProfileEditorValues(
@@ -3219,6 +3452,138 @@ class RightPane(wx.Panel):
                     self._selected_event_editor_revision,
                 )
             )
+
+    def _open_extended_profile_editor(
+        self,
+        *,
+        title: str,
+        draft: ExtendedProfileDraftModel,
+        profile_id: str | None,
+        is_update: bool,
+        active_locked: bool,
+    ) -> None:
+        state = self._model_profile_panel_state
+        preset_options = tuple(
+            (opt.id, opt.display_name) for opt in state.preset_options
+        ) or (("builtin:standard-hold", "標準 (hold)"),)
+        dlg = ExtendedProfileEditorDialog(
+            self,
+            title=title,
+            draft=draft,
+            profile_id=profile_id,
+            preset_options=preset_options,
+            application_morph_upper_limit=state.application_morph_upper_limit,
+            application_morph_upper_limit_source=state.application_morph_upper_limit_source,
+            active_locked=active_locked,
+        )
+        if self.on_profile_draft_state_changed is not None:
+            self.on_profile_draft_state_changed(True)
+        try:
+            if dlg.ShowModal() != wx.ID_OK or dlg.result_profile is None:
+                return
+            if is_update:
+                if self.on_update_extended_profile is not None and profile_id is not None:
+                    self.on_update_extended_profile(
+                        ExtendedModelProfileUpdateRequest(
+                            profile_id,
+                            dlg.result_profile,
+                            state.panel_revision,
+                            self._selected_event_editor_revision,
+                        )
+                    )
+            else:
+                if self.on_create_extended_profile is not None:
+                    self.on_create_extended_profile(
+                        ExtendedModelProfileCreateRequest(
+                            dlg.result_profile,
+                            state.panel_revision,
+                        )
+                    )
+        finally:
+            if self.on_profile_draft_state_changed is not None:
+                self.on_profile_draft_state_changed(False)
+            dlg.Destroy()
+
+    def _on_create_extended_model_profile(self, event) -> None:
+        event.Skip()
+        state = self._model_profile_panel_state
+        if state.busy or not state.mutation_available:
+            return
+        valid_preset_ids = {item.id for item in state.preset_options}
+        preferred_ids = (
+            state.active_baseline_preset_id,
+            state.active_preset_id,
+            "builtin:standard-hold",
+        )
+        default_preset_id = next(
+            (item for item in preferred_ids if item in valid_preset_ids),
+            state.preset_options[0].id if state.preset_options else "builtin:standard-hold",
+        )
+        self._open_extended_profile_editor(
+            title="拡張モデルプロファイルを作成",
+            draft=ExtendedProfileDraftModel.create_default(default_preset_id=default_preset_id),
+            profile_id=None,
+            is_update=False,
+            active_locked=False,
+        )
+
+    def _on_duplicate_as_extended_model_profile(self, event) -> None:
+        event.Skip()
+        state = self._model_profile_panel_state
+        item = self._selected_model_profile_item()
+        if (
+            state.busy
+            or not state.mutation_available
+            or item is None
+            or item.profile_kind != "legacy"
+            or item.morph_name_set_id is None
+        ):
+            return
+        legacy_source = ModelProfile(
+            id=item.id,
+            display_name=item.display_name,
+            morph_name_set_id=item.morph_name_set_id,
+            morph_upper_limit=item.morph_upper_limit,
+            generation_overrides=item.generation_overrides,
+            default_preset_id=item.default_preset_id,
+        )
+        draft = ExtendedProfileDraftModel.from_legacy_as_new_extended(legacy_source)
+        self._open_extended_profile_editor(
+            title="旧プロファイルから拡張プロファイルを複製作成",
+            draft=draft,
+            profile_id=None,
+            is_update=False,
+            active_locked=False,
+        )
+
+    def _on_ini_recovery_action(
+        self,
+        event,
+        action: Literal[
+            "select_no_profile",
+            "reload_settings",
+            "recreate_ini_with_backup",
+            "clear_unresolved_profile",
+        ],
+    ) -> None:
+        event.Skip()
+        state = self._model_profile_panel_state
+        if state.busy:
+            return
+        if action == "recreate_ini_with_backup":
+            backup_hint = state.ini_backup_dir_hint or "設定ファイルと同じフォルダ"
+            confirm = wx.MessageBox(
+                f"既存の設定ファイルをバックアップ先（{backup_hint}）へ退避したうえで、既定値で再作成します。\n"
+                "壊れた設定ファイルの項目は引き継がれません。よろしいですか？",
+                "設定ファイルの再作成確認",
+                wx.YES_NO | wx.ICON_WARNING,
+                self,
+            )
+            if confirm != wx.ID_YES:
+                return
+        callback = self.on_ini_recovery_action
+        if callback is not None:
+            callback(IniRecoveryActionRequest(action, state.panel_revision))
 
     def _on_delete_model_profile(self, event) -> None:
         event.Skip()

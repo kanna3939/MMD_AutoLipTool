@@ -11,6 +11,7 @@ class ParameterPanel(wx.Panel):
         self._init_ui()
 
     def _init_ui(self):
+        root_sizer = wx.BoxSizer(wx.VERTICAL)
         sizer = wx.BoxSizer(wx.HORIZONTAL)
 
         # morph_upper_limit
@@ -57,7 +58,23 @@ class ParameterPanel(wx.Panel):
             8,
         )
 
-        self.SetSizer(sizer)
+        root_sizer.Add(sizer, 0, wx.EXPAND)
+        self.st_morph_limit_hint = wx.StaticText(self, label="")
+        self.st_morph_limit_hint.Hide()
+        root_sizer.Add(self.st_morph_limit_hint, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 5)
+        self.SetSizer(root_sizer)
+
+    def set_morph_upper_limit_hint(self, text: str) -> None:
+        normalized = text or ""
+        if self.st_morph_limit_hint.GetLabel() != normalized:
+            self.st_morph_limit_hint.SetLabel(normalized)
+        should_show = bool(normalized)
+        if self.st_morph_limit_hint.IsShown() != should_show:
+            self.st_morph_limit_hint.Show(should_show)
+            self.Layout()
+
+    def get_morph_upper_limit_hint(self) -> str:
+        return self.st_morph_limit_hint.GetLabel()
 
     def set_output_edit_status(self, text: str) -> None:
         if self.st_output_edit_status.GetLabel() != text:

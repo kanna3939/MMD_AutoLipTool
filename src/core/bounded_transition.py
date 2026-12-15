@@ -149,7 +149,8 @@ def bounded_baseline_points(resolved, mapping, guards):
 
 
 def build_bounded_issuer(*, origin, base_input, adjustment_snapshot, input_snapshot,
-                         resolved_profile_id, output_morph_names, cancelled=None, capture_binding=None):
+                         resolved_profile_id, output_morph_names, cancelled=None, capture_binding=None,
+                         logical_vowel_upper_limits=None):
     from src.core.final_output_projection import (build_closure_issuer_context, SEMANTIC_VOWEL_ORDER,
         LEGACY_NUMERIC_POLICY_ID, LEGACY_CURVE_POLICY_ID, CROSSFADE_POLICY_ID)
     from src.core.final_morph_transition_plan import TransitionPlanIssuerContext, transition_pair_identity
@@ -164,7 +165,8 @@ def build_bounded_issuer(*, origin, base_input, adjustment_snapshot, input_snaps
         numeric_policy_id=LEGACY_NUMERIC_POLICY_ID,curve_policy_id=LEGACY_CURVE_POLICY_ID,
         silence_policy_id="acoustic-core-precedence/v1",crossfade_policy_id=CROSSFADE_POLICY_ID)
     p=prepare_transition_source(base_input,adjustment_snapshot,policy,source_identity=source,
-                                acoustic_snapshot=input_snapshot.acoustic)
+                                acoustic_snapshot=input_snapshot.acoustic,
+                                logical_vowel_upper_limits=logical_vowel_upper_limits)
     source=replace(source,effective_plan_digest=effective_plan_snapshot_digest(p.unresolved_plan),
                    silence_policy_id=p.unresolved_plan.silence_policy)
     p=replace(p,source_identity=source)
@@ -177,7 +179,8 @@ def build_bounded_issuer(*, origin, base_input, adjustment_snapshot, input_snaps
     closure=build_closure_issuer_context(origin=origin,base_input=base_input,
         adjustment_snapshot=p.adjustment_snapshot,effective_plan=resolved,
         manual_revision=input_snapshot.manual_revision,resolved_profile_id=resolved_profile_id,
-        output_morph_names=output_morph_names)
+        output_morph_names=output_morph_names,
+        logical_vowel_upper_limits=logical_vowel_upper_limits)
     closure=replace(closure,schedule_admission=admission,
         baseline_points=bounded_baseline_points(resolved,source.output_mapping,scheduled.closure_guards))
     lineage=TransitionSourceLineage(source_kind="live_analysis",origin_kind="accepted_analysis",
@@ -289,7 +292,8 @@ def validate_bounded_plan(plan,issuer,resolution):
 
 def build_bounded_shared_output(*, origin, base_input, adjustment_snapshot, input_snapshot,
         evaluation_request=None, default_selection=None, resolved_profile_id, output_morph_names, normalized_text_path,
-        closure_contract, ticket=0, lifecycle_epoch=0, lifecycle_signature=None, cancelled=None):
+        closure_contract, ticket=0, lifecycle_epoch=0, lifecycle_signature=None, cancelled=None,
+        logical_vowel_upper_limits=None):
     from src.core.final_output_projection import (
         FinalOutputSyncResult, FinalOutputIdentity, SharedFinalOutputContext,
         TransitionSharedOutputBinding, build_final_output_input_identity,
@@ -316,7 +320,8 @@ def build_bounded_shared_output(*, origin, base_input, adjustment_snapshot, inpu
             raise ValueError("bounded request and accepted origin differ")
         issuer,resolution=build_bounded_issuer(origin=origin,base_input=base_input,
             adjustment_snapshot=adjustment_snapshot,input_snapshot=input_snapshot,
-            resolved_profile_id=resolved_profile_id,output_morph_names=output_morph_names,cancelled=cancelled)
+            resolved_profile_id=resolved_profile_id,output_morph_names=output_morph_names,cancelled=cancelled,
+            logical_vowel_upper_limits=logical_vowel_upper_limits)
         candidate=build_transition_candidate(issuer,resolution)
         if candidate.state!="valid" or candidate.plan is None:
             raise ValueError(";".join(candidate.issues))

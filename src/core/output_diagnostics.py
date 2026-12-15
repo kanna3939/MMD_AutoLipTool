@@ -279,6 +279,23 @@ def _validate_optional_non_negative_int(value: object, field_name: str) -> None:
         raise ValueError(f"{field_name} must be None or a non-negative integer")
 
 
+def _validate_extended_output_summary(summary: object) -> None:
+    if summary is None:
+        return
+    for attr_name in (
+        "binding_digest",
+        "profile_snapshot_digest",
+        "projection_digest",
+    ):
+        value = getattr(summary, attr_name, None)
+        if (
+            type(value) is not str
+            or len(value) != 64
+            or any(char not in "0123456789abcdef" for char in value)
+        ):
+            raise ValueError(f"extended_output_summary.{attr_name} is invalid")
+
+
 def _validate_generation_summary_fields(
     *,
     active_long_vowel_mode: object,
@@ -676,6 +693,7 @@ class DiagnosticSnapshotInput:
     shared_final_output_restriction_event_targets: tuple[object, ...] = ()
     transition_summary: TransitionDiagnosticSummary | None = None
     cleanup_summary: object | None = None
+    extended_output_summary: object | None = None
 
     def __post_init__(self) -> None:
         if self.effective_writer_input_state not in _EFFECTIVE_WRITER_INPUT_STATES:
@@ -739,6 +757,7 @@ class DiagnosticSnapshotInput:
             raise ValueError("transition_summary is invalid")
         if self.cleanup_summary is not None and not hasattr(self.cleanup_summary, "summary_digest"):
             raise ValueError("cleanup_summary is invalid")
+        _validate_extended_output_summary(self.extended_output_summary)
         object.__setattr__(
             self,
             "shared_final_output_restrictions",
@@ -904,6 +923,18 @@ class DiagnosticItem:
 
 
 @dataclass(frozen=True)
+class ModelProfileSessionDiagnosticsSummary:
+    active_profile_kind: str = "none"
+    application_morph_upper_limit: float | None = None
+    application_morph_upper_limit_source: str | None = None
+    ini_status: str = "ok"
+    save_blocked: bool = False
+    save_blocked_reason: str | None = None
+    profile_draft_active: bool = False
+    logical_vowel_limit_violations: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class OutputDiagnosticsSnapshot:
     input_summary: InputDiagnosticsSummary
     analysis_summary: AnalysisDiagnosticsSummary
@@ -920,6 +951,8 @@ class OutputDiagnosticsSnapshot:
     shared_final_output_restriction_event_targets: tuple[object, ...] = ()
     transition_summary: TransitionDiagnosticSummary | None = None
     cleanup_summary: object | None = None
+    extended_output_summary: object | None = None
+    model_profile_session_summary: ModelProfileSessionDiagnosticsSummary | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "items", tuple(self.items))
@@ -933,6 +966,7 @@ class OutputDiagnosticsSnapshot:
             raise ValueError("transition_summary is invalid")
         if self.cleanup_summary is not None and not hasattr(self.cleanup_summary, "summary_digest"):
             raise ValueError("cleanup_summary is invalid")
+        _validate_extended_output_summary(self.extended_output_summary)
         object.__setattr__(
             self,
             "shared_final_output_restrictions",
@@ -1294,6 +1328,8 @@ def build_save_state_fingerprint_payload(
     items: tuple[DiagnosticItem, ...],
 ) -> FingerprintPayload:
     """Build the canonical identity of the effective VMD writer input."""
+    if snapshot_input.extended_output_summary is not None:
+        raise ValueError("extended_output_summary requires shared_final_output_identity")
     if snapshot_input.input_mode not in _INPUT_MODES:
         raise ValueError(f"unsupported input_mode: {snapshot_input.input_mode}")
     effective_state = snapshot_input.effective_writer_input_state
@@ -1442,6 +1478,14 @@ def build_shared_final_output_fingerprint_payload(
         ):
             raise ValueError("cleanup summary differs from final-output identity")
         payload += (("cleanup_summary_digest", cleanup_summary.summary_digest),)
+    extended_summary = snapshot_input.extended_output_summary
+    if extended_summary is not None:
+        _validate_extended_output_summary(extended_summary)
+        payload += (
+            ("extended_binding_digest", extended_summary.binding_digest),
+            ("extended_profile_snapshot_digest", extended_summary.profile_snapshot_digest),
+            ("extended_projection_digest", extended_summary.projection_digest),
+        )
     return payload
 
 
@@ -1559,6 +1603,11 @@ def build_output_diagnostics_snapshot(
         raise ValueError(f"unsupported input_mode: {snapshot_input.input_mode}")
     if not isinstance(snapshot_input.writer_parameters, VmdWriterParameters):
         raise ValueError("writer_parameters must be VmdWriterParameters")
+    if (
+        snapshot_input.shared_final_output_identity is None
+        and snapshot_input.extended_output_summary is not None
+    ):
+        raise ValueError("extended_output_summary requires shared_final_output_identity")
     plan = snapshot_input.timing_plan
     nonfinite_failure: DiagnosticFailureInput | None = None
     if plan is not None:
@@ -1893,6 +1942,7 @@ def build_output_diagnostics_snapshot(
         ),
         transition_summary=snapshot_input.transition_summary,
         cleanup_summary=snapshot_input.cleanup_summary,
+        extended_output_summary=snapshot_input.extended_output_summary,
     )
 
 

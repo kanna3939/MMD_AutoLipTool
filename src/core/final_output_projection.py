@@ -59,7 +59,18 @@ from src.vmd_writer.final_morph_transition_adapter import (
     project_validated_transition_plan,
 )
 from src.vmd_writer.final_morph_legacy_bridge import capture_issuer_evidence
+from src.core.extended_model_profiles import ExtendedProfileSnapshot
+from src.core.target_morph_projection import (
+    GlobalSilenceCoreRange,
+    LogicalCurvePoint,
+    LogicalCurveSetInput,
+    TargetMorphProjection,
+)
+from src.core.target_morph_validation import TargetMorphValidationResult
 from src.core.transition_evaluation import TransitionEvaluationRequest
+
+
+EXTENDED_OUTPUT_BINDING_SCHEMA_ID = "mp-extended-output-binding/v1"
 
 
 _EVENT_SOURCE_PATTERN = re.compile(r"source:event:(0|[1-9][0-9]*)\Z")
@@ -111,6 +122,7 @@ def build_closure_issuer_context(
     output_morph_names: tuple[str, ...],
     protected_points: tuple[ClosureProtectedPoint, ...] = (),
     explicit_requirement_boundaries: tuple[ClosureExplicitBoundary, ...] = (),
+    logical_vowel_upper_limits: dict[str, float] | None = None,
 ) -> ClosureIssuerContext:
     """Build a complete B2 issuer from one accepted, immutable UI snapshot."""
     if not isinstance(origin, FinalOutputOrigin) or origin.base_plan_digest is None:
@@ -164,11 +176,19 @@ def build_closure_issuer_context(
             key=lambda item: (item[0], SEMANTIC_VOWEL_ORDER.index(item[1])),
         )
     )
+    normalized_logical_limits = (
+        None
+        if logical_vowel_upper_limits is None
+        else tuple(
+            sorted((str(k), float(v)) for k, v in logical_vowel_upper_limits.items())
+        )
+    )
     return ClosureIssuerContext(
         legacy_context=legacy_context,
         baseline_points=baseline_points,
         protected_points=protected_points,
         explicit_requirement_boundaries=explicit_requirement_boundaries,
+        logical_vowel_upper_limits=normalized_logical_limits,
     )
 
 
@@ -745,6 +765,7 @@ class FinalOutputSyncResult:
     expected_application_binding_digest: str | None = None
     expected_cleanup_input_digest: str | None = None
     expected_cleanup_application_binding_digest: str | None = None
+    extended_output_binding: object | None = None
 
     def __post_init__(self) -> None:
         if self.status not in {"valid", "invalid", "unavailable", "stale"}:
@@ -1296,7 +1317,192 @@ def build_transition_shared_final_output_context(
         )
 
 
+def compute_extended_output_binding_digest(
+    *,
+    logical_identity_digest: str,
+    profile_snapshot_digest: str,
+    projection_digest: str,
+    numeric_policy_id: str,
+    curve_policy_id: str,
+) -> str:
+    """Compute canonical SHA-256 binding digest tying logical output, profile, and projection."""
+    _require_digest(logical_identity_digest, "logical_identity_digest")
+    _require_digest(profile_snapshot_digest, "profile_snapshot_digest")
+    _require_digest(projection_digest, "projection_digest")
+    _require_text(numeric_policy_id, "numeric_policy_id")
+    _require_text(curve_policy_id, "curve_policy_id")
+    payload = {
+        "schema_id": EXTENDED_OUTPUT_BINDING_SCHEMA_ID,
+        "logical_identity_digest": logical_identity_digest,
+        "profile_snapshot_digest": profile_snapshot_digest,
+        "projection_digest": projection_digest,
+        "numeric_policy_id": numeric_policy_id,
+        "curve_policy_id": curve_policy_id,
+    }
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class ExtendedOutputDiagnosticSummary:
+    profile_id: str
+    profile_snapshot_digest: str
+    projection_digest: str
+    binding_digest: str
+    numeric_policy_id: str
+    curve_policy_id: str
+    owned_target_morph_count: int
+    record_count: int
+
+    def __post_init__(self) -> None:
+        _require_text(self.profile_id, "profile_id")
+        _require_digest(self.profile_snapshot_digest, "profile_snapshot_digest")
+        _require_digest(self.projection_digest, "projection_digest")
+        _require_digest(self.binding_digest, "binding_digest")
+        _require_text(self.numeric_policy_id, "numeric_policy_id")
+        _require_text(self.curve_policy_id, "curve_policy_id")
+        _require_non_negative_int(
+            self.owned_target_morph_count, "owned_target_morph_count"
+        )
+        _require_non_negative_int(self.record_count, "record_count")
+
+
+@dataclass(frozen=True, slots=True)
+class ExtendedTargetOutputBinding:
+    logical_identity_digest: str
+    profile_snapshot: ExtendedProfileSnapshot
+    curve_input: LogicalCurveSetInput
+    projection: TargetMorphProjection
+    validation_result: TargetMorphValidationResult
+    binding_digest: str
+    diagnostic_summary: ExtendedOutputDiagnosticSummary
+
+    def __post_init__(self) -> None:
+        _require_digest(self.logical_identity_digest, "logical_identity_digest")
+        if not isinstance(self.profile_snapshot, ExtendedProfileSnapshot):
+            raise ValueError("profile_snapshot must be ExtendedProfileSnapshot")
+        if not isinstance(self.curve_input, LogicalCurveSetInput):
+            raise ValueError("curve_input must be LogicalCurveSetInput")
+        if not isinstance(self.projection, TargetMorphProjection):
+            raise ValueError("projection must be TargetMorphProjection")
+        if not isinstance(self.validation_result, TargetMorphValidationResult):
+            raise ValueError("validation_result must be TargetMorphValidationResult")
+        if not self.validation_result.valid:
+            raise ValueError("extended output binding requires a valid validation_result")
+        if not isinstance(self.diagnostic_summary, ExtendedOutputDiagnosticSummary):
+            raise ValueError("diagnostic_summary must be ExtendedOutputDiagnosticSummary")
+        if self.curve_input.logical_identity_digest != self.logical_identity_digest:
+            raise ValueError("curve_input logical_identity_digest differs from binding")
+        if self.projection.logical_identity_digest != self.logical_identity_digest:
+            raise ValueError("projection logical_identity_digest differs from binding")
+        if self.projection.profile_snapshot_digest != self.profile_snapshot.digest:
+            raise ValueError("projection profile_snapshot_digest differs from snapshot")
+        expected_digest = compute_extended_output_binding_digest(
+            logical_identity_digest=self.logical_identity_digest,
+            profile_snapshot_digest=self.profile_snapshot.digest,
+            projection_digest=self.projection.projection_digest,
+            numeric_policy_id=self.projection.numeric_policy_id,
+            curve_policy_id=self.projection.curve_policy_id,
+        )
+        if self.binding_digest != expected_digest:
+            raise ValueError("binding_digest differs from canonical extended output binding")
+        expected_summary = ExtendedOutputDiagnosticSummary(
+            profile_id=self.profile_snapshot.profile_id,
+            profile_snapshot_digest=self.profile_snapshot.digest,
+            projection_digest=self.projection.projection_digest,
+            binding_digest=self.binding_digest,
+            numeric_policy_id=self.projection.numeric_policy_id,
+            curve_policy_id=self.projection.curve_policy_id,
+            owned_target_morph_count=len(self.projection.owned_target_morphs),
+            record_count=len(self.projection.wire_points),
+        )
+        if self.diagnostic_summary != expected_summary:
+            raise ValueError("diagnostic_summary differs from extended output binding")
+
+
+def extract_logical_curve_set_from_shared_context(
+    context: SharedFinalOutputContext,
+    final_projection: ClosureProjection,
+) -> LogicalCurveSetInput:
+    """Extract the five logical curves and closure bounds from a validated shared context."""
+    if not isinstance(context, SharedFinalOutputContext):
+        raise ValueError("context must be SharedFinalOutputContext")
+    if not isinstance(final_projection, ClosureProjection):
+        raise ValueError("final_projection must be ClosureProjection")
+
+    points_by_vowel: dict[str, list[LogicalCurvePoint]] = {
+        vowel: [] for vowel in SEMANTIC_VOWEL_ORDER
+    }
+    max_semantic_frame: int | None = None
+    for frame_no, semantic_morph, value in final_projection.semantic_points:
+        if semantic_morph not in points_by_vowel:
+            raise ValueError(f"unsupported semantic morph in projection: {semantic_morph!r}")
+        points_by_vowel[semantic_morph].append(
+            LogicalCurvePoint(frame_no=frame_no, value=value)
+        )
+        if max_semantic_frame is None or frame_no > max_semantic_frame:
+            max_semantic_frame = frame_no
+
+    curves = {
+        vowel: tuple(sorted(points, key=lambda item: item.frame_no))
+        for vowel, points in points_by_vowel.items()
+    }
+
+    base_closure = (
+        context.cleanup_binding.upstream_context.candidate.plan
+        if context.cleanup_binding is not None
+        else context.candidate.plan
+    )
+    if base_closure is None:
+        raise ValueError("shared context has no base closure plan")
+
+    silence_ranges_by_vowel: dict[str, set[tuple[int, int]]] = {
+        vowel: set() for vowel in SEMANTIC_VOWEL_ORDER
+    }
+    max_closure_end_frame: int | None = None
+    for requirement in base_closure.requirements:
+        if requirement.kind == "silence_core":
+            if requirement.semantic_morph in silence_ranges_by_vowel:
+                silence_ranges_by_vowel[requirement.semantic_morph].add(
+                    (requirement.start_frame, requirement.end_frame)
+                )
+        elif requirement.kind == "per_morph_closure":
+            if max_closure_end_frame is None or requirement.end_frame > max_closure_end_frame:
+                max_closure_end_frame = requirement.end_frame
+
+    common_silence_ranges = set.intersection(
+        *(silence_ranges_by_vowel[vowel] for vowel in SEMANTIC_VOWEL_ORDER)
+    )
+    global_silence_core_ranges = tuple(
+        GlobalSilenceCoreRange(start_frame=start_frame, end_frame=end_frame)
+        for start_frame, end_frame in sorted(common_silence_ranges)
+    )
+
+    terminal_candidates = [
+        frame
+        for frame in (max_closure_end_frame, max_semantic_frame)
+        if frame is not None
+    ]
+    terminal_frame = max(terminal_candidates) if terminal_candidates else None
+
+    return LogicalCurveSetInput(
+        curves=curves,
+        logical_identity_digest=context.identity.binding_digest,
+        global_silence_core_ranges=global_silence_core_ranges,
+        terminal_frame=terminal_frame,
+    )
+
+
 __all__ = [
+    "EXTENDED_OUTPUT_BINDING_SCHEMA_ID",
+    "ExtendedOutputDiagnosticSummary",
+    "ExtendedTargetOutputBinding",
     "FinalOutputIdentity",
     "FinalOutputInputIdentity",
     "FinalOutputSyncResult",
@@ -1310,6 +1516,8 @@ __all__ = [
     "build_shared_final_output_context",
     "build_transition_shared_final_output_context",
     "canonical_transition_generation_token",
+    "compute_extended_output_binding_digest",
+    "extract_logical_curve_set_from_shared_context",
     "shared_output_consumer_view",
     "capture_source_event_metadata",
 ]

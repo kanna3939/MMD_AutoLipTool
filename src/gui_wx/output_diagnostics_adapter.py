@@ -22,6 +22,7 @@ from src.core import (
     resolve_vmd_writer_timing_plan,
     GenerationState,
 )
+from src.core.output_diagnostics import ModelProfileSessionDiagnosticsSummary
 from src.core.generation_presets import GenerationSettings
 from src.core.event_adjustment import AdjustmentLayerSnapshot
 from src.core.morph_name_sets import (
@@ -631,7 +632,38 @@ def build_output_diagnostics_snapshot_from_ui_state(
             shared_restriction_event_targets
         ),
     )
-    return build_output_diagnostics_snapshot(snapshot_input)
+    snapshot = build_output_diagnostics_snapshot(snapshot_input)
+    ext_binding = getattr(state, "extended_output_binding", None)
+    ext_summary = (
+        None if ext_binding is None else getattr(ext_binding, "diagnostic_summary", None)
+    )
+    session_summary = build_model_profile_session_diagnostics_summary(state)
+    return replace(
+        snapshot,
+        extended_output_summary=ext_summary,
+        model_profile_session_summary=session_summary,
+    )
+
+
+def build_model_profile_session_diagnostics_summary(
+    state: UiState,
+) -> ModelProfileSessionDiagnosticsSummary:
+    return ModelProfileSessionDiagnosticsSummary(
+        active_profile_kind=str(getattr(state, "active_profile_kind", "none")),
+        application_morph_upper_limit=float(
+            getattr(state, "application_morph_upper_limit", state.resolved_morph_upper_limit)
+        ),
+        application_morph_upper_limit_source=str(
+            getattr(state, "application_morph_upper_limit_source", "default")
+        ),
+        ini_status=str(getattr(state, "ini_status", "ok")),
+        save_blocked=bool(getattr(state, "save_blocked", False)),
+        save_blocked_reason=getattr(state, "save_blocked_reason", None),
+        profile_draft_active=bool(getattr(state, "profile_draft_active", False)),
+        logical_vowel_limit_violations=tuple(
+            getattr(state, "logical_vowel_limit_violations", ())
+        ),
+    )
 
 
 def capture_shared_output_diagnostics_seed(
@@ -982,6 +1014,47 @@ def format_output_diagnostics_info(
         "voice_only": "音声のみ",
     }.get(input_summary.input_mode, input_summary.input_mode)
 
+    session_summary = getattr(snapshot, "model_profile_session_summary", None)
+    if session_summary is not None:
+        kind_label = {
+            "none": "未選択",
+            "legacy": "旧プロファイル (legacy)",
+            "extended": "拡張プロファイル (extended)",
+        }.get(session_summary.active_profile_kind, session_summary.active_profile_kind)
+        session_lines = (
+            "",
+            "[モデルプロファイル状態]",
+            f"プロファイル種別: {kind_label}",
+            f"基準モーフ最大値(G): {session_summary.application_morph_upper_limit} "
+            f"(由来: {session_summary.application_morph_upper_limit_source})",
+            f"INI状態: {session_summary.ini_status}",
+            f"保存ブロック: {'あり' if session_summary.save_blocked else 'なし'}"
+            + (
+                f" ({session_summary.save_blocked_reason})"
+                if session_summary.save_blocked_reason
+                else ""
+            ),
+            f"プロファイル編集中: {'はい' if session_summary.profile_draft_active else 'いいえ'}",
+            f"母音上限超過数: {len(session_summary.logical_vowel_limit_violations)} 件",
+        )
+    else:
+        session_lines = ()
+
+    extended_summary = getattr(snapshot, "extended_output_summary", None)
+    if extended_summary is not None:
+        extended_lines = (
+            "",
+            "[モデルプロファイル変換]",
+            f"プロファイルID: {extended_summary.profile_id}",
+            f"所有実モーフ数: {extended_summary.owned_target_morph_count} 件",
+            f"実モーフ出力キー数: {extended_summary.record_count} 件",
+            f"数値契約: {extended_summary.numeric_policy_id} / {extended_summary.curve_policy_id}",
+            f"スナップショットdigest: {extended_summary.profile_snapshot_digest[:12]}",
+            "Preview: 論理5母音表示（実モーフ変換・安全上限はVMD出力時に適用）",
+        )
+    else:
+        extended_lines = ()
+
     return "\n".join(
         (
             "[入力]",
@@ -1028,6 +1101,8 @@ def format_output_diagnostics_info(
             "長音decay run数: "
             f"{generation_summary.effective_long_vowel_decay_run_count if generation_summary.effective_long_vowel_decay_run_count is not None else '(未算出)'}",
             f"診断schema: {generation_summary.fingerprint_schema_version}",
+            *session_lines,
+            *extended_lines,
             "",
             *cleanup_lines,
             "",

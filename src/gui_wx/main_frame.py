@@ -3520,6 +3520,18 @@ class MainFrame(wx.Frame):
         self.right_pane.on_model_profile_delete_callback = (
             self._on_model_profile_delete_request
         )
+        self.right_pane.on_create_extended_profile = (
+            self._on_extended_model_profile_create_request
+        )
+        self.right_pane.on_update_extended_profile = (
+            self._on_extended_model_profile_update_request
+        )
+        self.right_pane.on_ini_recovery_action = (
+            self._on_ini_recovery_action_request
+        )
+        self.right_pane.on_profile_draft_state_changed = (
+            self._on_profile_draft_state_changed
+        )
         self.right_pane.on_whisper_model_select_callback = (
             self._on_whisper_model_select_request
         )
@@ -3641,6 +3653,7 @@ class MainFrame(wx.Frame):
         adjustment_only: bool = False,
     ):
         """[MS15-B5] 統合UI状態同期メソッド"""
+        self._refresh_logical_vowel_limit_violations()
         self._invalidate_stale_shared_final_output_request()
         if self.ui_state.output_edit_draft_dirty:
             self._sync_output_edit_draft_view(
@@ -3764,6 +3777,7 @@ class MainFrame(wx.Frame):
                     snapshot,
                     effective_plan_hint=effective_plan_hint,
                     defer_resolution=effective_plan_hint is None,
+                    logical_vowel_upper_limits=self._current_logical_vowel_upper_limits(),
                 )
             except (AdjustmentContractError, TypeError, ValueError):
                 state.output_edit_draft_error = "編集タイムラインを更新できません。"
@@ -3865,7 +3879,11 @@ class MainFrame(wx.Frame):
             draft_revision=state.output_edit_draft_revision,
             base_plan_identity_digest=identity.digest,
             purpose="draft_preview",
-            compute=lambda: resolve_effective_shape_plan(base_input, snapshot),
+            compute=lambda: resolve_effective_shape_plan(
+                base_input,
+                snapshot,
+                logical_vowel_upper_limits=self._current_logical_vowel_upper_limits(),
+            ),
         )
         self._latest_draft_preview_request = request
         state.output_edit_apply_status = "編集タイムラインを更新中…"
@@ -4287,6 +4305,11 @@ class MainFrame(wx.Frame):
             ),
             transition_acoustic_digest,
             None if cleanup_request is None else cleanup_request.request_digest,
+            (
+                None
+                if state.extended_profile_snapshot is None
+                else state.extended_profile_snapshot.digest
+            ),
         )
 
     def _invalidate_stale_shared_final_output_request(self) -> None:
@@ -4507,6 +4530,7 @@ class MainFrame(wx.Frame):
                 )
                 else None
             ),
+            extended_profile_snapshot=state.extended_profile_snapshot,
         )
         self._latest_shared_final_output_request = request
         if request is not None:
@@ -4704,6 +4728,7 @@ class MainFrame(wx.Frame):
                     )
                     else None
                 ),
+                extended_profile_snapshot=state.extended_profile_snapshot,
             )
         except (AdjustmentContractError, AttributeError, TypeError, ValueError, RuntimeError):
             request = None
@@ -4841,11 +4866,15 @@ class MainFrame(wx.Frame):
             apply_failure_reason = "output_edit_result_contract_rejected"
         if accepted:
             state.final_output_state = lifecycle
+            state.extended_output_binding = result.extended_output_binding
             state.current_timing_plan = pending["timing_plan"]
             output_state = pending["output_state"]
             state.generation_state = output_state.generation_state
             state.resolved_morph_upper_limit = output_state.morph_upper_limit
             state.model_profile_state = pending["model_profile_state"]
+            if state.model_profile_state.active_model_profile_id is None:
+                state.application_morph_upper_limit = state.resolved_morph_upper_limit
+                state.application_morph_upper_limit_source = "saved"
             state.output_edit_history_state = pending["history"]
             state._sync_legacy_adjustment_history()
             state.set_busy(False, preserve_final_output_context=True)
@@ -4855,7 +4884,18 @@ class MainFrame(wx.Frame):
             state.initialize_output_edit_draft_baseline()
             if state.selected_source_event_index is not None:
                 state.selected_base_plan_identity_digest = output_state.base_plan_identity.digest
-            self._shared_final_output_diagnostics = result.diagnostics_snapshot
+            self._refresh_logical_vowel_limit_violations()
+            from dataclasses import replace as _dc_replace
+            from gui_wx.output_diagnostics_adapter import (
+                build_model_profile_session_diagnostics_summary,
+            )
+
+            self._shared_final_output_diagnostics = _dc_replace(
+                result.diagnostics_snapshot,
+                model_profile_session_summary=build_model_profile_session_diagnostics_summary(
+                    state
+                ),
+            )
             duration_sec = self._selected_audio_duration_sec() or 0.0
             self._remember_accepted_output_preview(
                 result.context,
@@ -4880,8 +4920,8 @@ class MainFrame(wx.Frame):
                 )
             else:
                 state.clear_selection()
-            self.right_pane.set_info_snapshot(result.diagnostics_snapshot)
-            self.right_pane.set_warning_snapshot(result.diagnostics_snapshot)
+            self.right_pane.set_info_snapshot(self._shared_final_output_diagnostics)
+            self.right_pane.set_warning_snapshot(self._shared_final_output_diagnostics)
             self._update_cleanup_event_choices(result.context)
             self._selected_preset_id = state.generation_state.active_preset_id
             self._selected_model_profile_id = state.model_profile_state.active_model_profile_id
@@ -5059,6 +5099,18 @@ class MainFrame(wx.Frame):
                     "共有最終出力を現在条件で採用できません。"
                 )
             return
+        self.ui_state.extended_output_binding = result.extended_output_binding
+        from dataclasses import replace as _dc_replace
+        from gui_wx.output_diagnostics_adapter import (
+            build_model_profile_session_diagnostics_summary,
+        )
+
+        diagnostics_snapshot = _dc_replace(
+            diagnostics_snapshot,
+            model_profile_session_summary=build_model_profile_session_diagnostics_summary(
+                self.ui_state
+            ),
+        )
         self._shared_final_output_diagnostics = diagnostics_snapshot
         duration_sec = self._selected_audio_duration_sec() or 0.0
         self._remember_accepted_output_preview(
@@ -5452,13 +5504,25 @@ class MainFrame(wx.Frame):
                     and current.issuer_context.legacy_context.base_input == base_input
                     and current.issuer_context.legacy_context.adjustment_snapshot == snapshot):
                 effective = current.issuer_context.legacy_context.effective_plan_snapshot
-            context = UiSyncContext(base_input, identity, effective)
+            current_logical_limits = self._current_logical_vowel_upper_limits()
+            frozen_logical_limits = (
+                None
+                if current_logical_limits is None
+                else tuple(sorted((str(k), float(v)) for k, v in current_logical_limits.items()))
+            )
+            context = UiSyncContext(base_input, identity, effective, frozen_logical_limits)
             self._current_ui_sync_context = context
             self._current_ui_sync_failure_reason = None
             return context
         cached = self._current_ui_sync_context
         current_output_state = state.current_output_edit_state
         self._current_ui_sync_diagnostic["sync_inputs"]["cache_state"] = "miss"
+        current_logical_limits = self._current_logical_vowel_upper_limits()
+        frozen_logical_limits = (
+            None
+            if current_logical_limits is None
+            else tuple(sorted((str(k), float(v)) for k, v in current_logical_limits.items()))
+        )
         if effective_plan_hint is None and cached is not None:
             if (
                 self._current_ui_sync_output_state == current_output_state
@@ -5467,6 +5531,7 @@ class MainFrame(wx.Frame):
                 == state.current_adjustment_snapshot
                 and cached.effective_plan.shape_parameters
                 == base_input.shape_parameters
+                and cached.logical_vowel_upper_limits == frozen_logical_limits
             ):
                 self._current_ui_sync_failure_reason = None
                 self._current_ui_sync_diagnostic["sync_inputs"]["cache_state"] = "hit"
@@ -5497,6 +5562,7 @@ class MainFrame(wx.Frame):
                 state.current_adjustment_snapshot,
                 effective_plan_hint=effective_plan_hint,
                 diagnostics=resolver_diagnostics,
+                logical_vowel_upper_limits=current_logical_limits,
             )
         except (AdjustmentContractError, TypeError, ValueError) as error:
             self._current_ui_sync_context = None
@@ -5582,12 +5648,20 @@ class MainFrame(wx.Frame):
             current = self.ui_state.final_output_state.current_context
             if current is None or current.issuer_context.legacy_context.base_input != base_input:
                 return None
+            current_logical_limits = self._current_logical_vowel_upper_limits()
+            frozen_logical_limits = (
+                None
+                if current_logical_limits is None
+                else tuple(sorted((str(k), float(v)) for k, v in current_logical_limits.items()))
+            )
             return UiSyncContext(base_input, build_base_plan_identity(base_input),
-                                 current.issuer_context.legacy_context.effective_plan_snapshot)
+                                 current.issuer_context.legacy_context.effective_plan_snapshot,
+                                 frozen_logical_limits)
         try:
             return build_ui_sync_context(
                 base_input,
                 state.current_adjustment_snapshot,
+                logical_vowel_upper_limits=self._current_logical_vowel_upper_limits(),
             )
         except (AdjustmentContractError, TypeError, ValueError):
             return None
@@ -5653,6 +5727,24 @@ class MainFrame(wx.Frame):
             else tuple(name for _, name in shared_context.input_identity.output_mapping)
         )
         lifecycle_signature = self._capture_final_output_lifecycle_signature()
+        if (
+            state.save_blocked
+            or state.profile_draft_active
+            or bool(state.logical_vowel_limit_violations)
+        ):
+            block_code = (
+                state.save_blocked_reason
+                or ("profile_draft_active" if state.profile_draft_active else "logical_vowel_limit_violation")
+            )
+            return DeliveryStartGateResult(
+                status="blocked",
+                blocking_codes=(block_code,),
+                warning_codes=(),
+                fingerprint=None,
+                candidate_state=None,
+            )
+        ext_snapshot = getattr(state, "extended_profile_snapshot", None)
+        ext_binding = getattr(state, "extended_output_binding", None)
         return evaluate_delivery_start_gate(
             effective_shape_plan=effective_shape_plan,
             diagnostics_snapshot=shared_snapshot,
@@ -5690,6 +5782,10 @@ class MainFrame(wx.Frame):
             ),
             expected_cleanup_application_binding_digest=(
                 state.final_output_state.expected_cleanup_application_binding_digest
+            ),
+            extended_output_binding=ext_binding,
+            expected_extended_profile_snapshot_digest=(
+                None if ext_snapshot is None else ext_snapshot.digest
             ),
         )
 
@@ -6147,7 +6243,10 @@ class MainFrame(wx.Frame):
 
     def _profile_store_items(self):
         if self.controller and hasattr(self.controller, "profile_store"):
-            return tuple(self.controller.profile_store.user_profiles)
+            store = self.controller.profile_store
+            if hasattr(store, "all_profiles"):
+                return tuple(store.all_profiles)
+            return tuple(store.user_profiles)
         return ()
 
     def _sync_model_profile_panel(self) -> None:
@@ -6156,7 +6255,11 @@ class MainFrame(wx.Frame):
             if self.controller and hasattr(self.controller, "profile_store")
             else None
         )
-        profiles = self._profile_store_items()
+        profiles = (
+            tuple(profile_store.all_profiles)
+            if profile_store is not None and hasattr(profile_store, "all_profiles")
+            else self._profile_store_items()
+        )
         preset_items = self._preset_store_items()
         preset_options = tuple(
             ModelProfilePresetOption(
@@ -6168,26 +6271,54 @@ class MainFrame(wx.Frame):
             for item in preset_items
         )
         preset_by_id = {item.id: item for item in preset_items}
+        from src.core.extended_model_profiles import ExtendedModelProfile
+
         profile_items = []
         for profile in profiles:
-            morph_name_set = get_builtin_morph_name_set(profile.morph_name_set_id)
             default_preset = preset_by_id.get(profile.default_preset_id)
-            profile_items.append(
-                ModelProfilePanelItem(
-                    id=profile.id,
-                    display_name=profile.display_name,
-                    morph_name_set_id=profile.morph_name_set_id,
-                    morph_name_set_display_name=morph_name_set.display_name,
-                    output_names=tuple(morph_name_set.output_names),
-                    morph_upper_limit=profile.morph_upper_limit,
-                    generation_overrides=profile.generation_overrides,
-                    default_preset_id=profile.default_preset_id,
-                    default_preset_display_name=(
-                        None if default_preset is None else default_preset.display_name
-                    ),
-                    default_preset_available=default_preset is not None,
+            if isinstance(profile, ExtendedModelProfile):
+                summary = (
+                    f"所有{len(profile.owned_target_morphs)}モーフ / "
+                    f"安全上限{len(profile.target_morph_limits)}件"
                 )
-            )
+                profile_items.append(
+                    ModelProfilePanelItem(
+                        id=profile.id,
+                        display_name=profile.display_name,
+                        morph_name_set_id=None,
+                        morph_name_set_display_name="拡張実モーフ",
+                        output_names=(),
+                        morph_upper_limit=profile.morph_upper_limit,
+                        generation_overrides=profile.generation_overrides,
+                        default_preset_id=profile.default_preset_id,
+                        default_preset_display_name=(
+                            None if default_preset is None else default_preset.display_name
+                        ),
+                        default_preset_available=default_preset is not None,
+                        profile_kind="extended",
+                        extended_profile=profile,
+                        target_morph_summary=summary,
+                    )
+                )
+            else:
+                morph_name_set = get_builtin_morph_name_set(profile.morph_name_set_id)
+                profile_items.append(
+                    ModelProfilePanelItem(
+                        id=profile.id,
+                        display_name=profile.display_name,
+                        morph_name_set_id=profile.morph_name_set_id,
+                        morph_name_set_display_name=morph_name_set.display_name,
+                        output_names=tuple(morph_name_set.output_names),
+                        morph_upper_limit=profile.morph_upper_limit,
+                        generation_overrides=profile.generation_overrides,
+                        default_preset_id=profile.default_preset_id,
+                        default_preset_display_name=(
+                            None if default_preset is None else default_preset.display_name
+                        ),
+                        default_preset_available=default_preset is not None,
+                        profile_kind="legacy",
+                    )
+                )
         items = tuple(profile_items)
         valid_ids = {item.id for item in items}
         draft_profile_state = self.ui_state.draft_model_profile_state
@@ -6248,6 +6379,9 @@ class MainFrame(wx.Frame):
                     item.default_preset_id,
                     item.default_preset_display_name,
                     item.default_preset_available,
+                    item.profile_kind,
+                    item.target_morph_summary,
+                    item.extended_profile,
                 )
                 for item in items
             ),
@@ -6272,10 +6406,29 @@ class MainFrame(wx.Frame):
             load_error_code,
             load_error_message,
             self.ui_state.is_busy,
+            self.ui_state.active_profile_kind,
+            self.ui_state.application_morph_upper_limit,
+            self.ui_state.application_morph_upper_limit_source,
+            self.ui_state.save_blocked,
+            self.ui_state.save_blocked_reason,
+            self.ui_state.ini_status,
+            self.ui_state.profile_draft_active,
         )
         if signature != self._model_profile_panel_signature:
             self._model_profile_panel_revision += 1
             self._model_profile_panel_signature = signature
+        ext_snap = getattr(self.ui_state, "extended_profile_snapshot", None)
+        active_ext_summary = (
+            f"所有{len(ext_snap.owned_target_morphs)}モーフ / "
+            f"安全上限{len(ext_snap.profile_target_morph_limits)}件"
+            if ext_snap is not None
+            else ""
+        )
+        ini_dir_hint = (
+            str(self.controller.settings_store.settings_path.parent)
+            if self.controller is not None and hasattr(self.controller, "settings_store")
+            else ""
+        )
         self.right_pane.set_model_profile_panel_state(
             ModelProfilePanelState(
                 items=items,
@@ -6309,8 +6462,108 @@ class MainFrame(wx.Frame):
                 load_error_message=load_error_message,
                 busy=self.ui_state.is_busy,
                 panel_revision=self._model_profile_panel_revision,
+                application_morph_upper_limit=float(
+                    self.ui_state.application_morph_upper_limit
+                ),
+                application_morph_upper_limit_source=str(
+                    self.ui_state.application_morph_upper_limit_source
+                ),
+                save_blocked=bool(self.ui_state.save_blocked),
+                save_blocked_reason=self.ui_state.save_blocked_reason,
+                ini_status=str(self.ui_state.ini_status),
+                ini_backup_dir_hint=ini_dir_hint,
+                active_profile_kind=(
+                    self.ui_state.active_profile_kind
+                    if self.ui_state.active_profile_kind in ("none", "legacy", "extended")
+                    else "none"
+                ),
+                active_target_morph_summary=active_ext_summary,
+                draft_active=bool(self.ui_state.profile_draft_active),
             )
         )
+        if hasattr(self, "param_panel") and hasattr(
+            self.param_panel, "set_morph_upper_limit_hint"
+        ):
+            if active_profile_id is not None:
+                from gui_wx.extended_profile_editor_dialog import (
+                    APPLICATION_G_LOCK_GUIDANCE,
+                    format_application_g_source_label,
+                )
+
+                src_label = format_application_g_source_label(
+                    self.ui_state.application_morph_upper_limit_source
+                )
+                self.param_panel.set_morph_upper_limit_hint(
+                    f"プロファイル適用中（基準G: {self.ui_state.application_morph_upper_limit:.2f} / {src_label}）。"
+                    f"{APPLICATION_G_LOCK_GUIDANCE}"
+                )
+            else:
+                self.param_panel.set_morph_upper_limit_hint("")
+
+    def _on_extended_model_profile_create_request(self, request) -> None:
+        if self.controller is None or self.ui_state.is_busy:
+            return
+        if not self._model_profile_request_is_current(request.expected_panel_revision):
+            return
+        result = self.controller.create_extended_model_profile(request.profile)
+        if not result.succeeded:
+            self.right_pane.set_model_profile_panel_notice(
+                result.error_message or f"拡張プロファイルを作成できませんでした ({result.error_code})。"
+            )
+            self._sync_model_profile_panel()
+            return
+        self._selected_model_profile_id = request.profile.id
+        if result.backup_path is not None:
+            self.right_pane.set_model_profile_panel_notice(
+                f"拡張プロファイルを保存し schema 2 へ移行しました（旧版との互換性はありません。"
+                f"バックアップ: {result.backup_path}）。"
+            )
+        else:
+            self.right_pane.set_model_profile_panel_notice(
+                f"拡張プロファイル「{request.profile.display_name}」を作成しました。"
+            )
+        self._sync_model_profile_panel()
+
+    def _on_extended_model_profile_update_request(self, request) -> None:
+        if self.controller is None or self.ui_state.is_busy:
+            return
+        if not self._model_profile_request_is_current(
+            request.expected_panel_revision,
+            expected_editor_revision=request.expected_editor_revision,
+        ):
+            return
+        result = self.controller.update_extended_model_profile(request.profile)
+        if not result.succeeded:
+            self.right_pane.set_model_profile_panel_notice(
+                result.error_message or f"拡張プロファイルを更新できませんでした ({result.error_code})。"
+            )
+            self._sync_model_profile_panel()
+            return
+        self.right_pane.set_model_profile_panel_notice(
+            f"拡張プロファイル「{request.profile.display_name}」を更新しました。"
+        )
+        self._sync_model_profile_panel()
+
+    def _on_ini_recovery_action_request(self, request) -> None:
+        if self.controller is None or self.ui_state.is_busy:
+            return
+        if not self._model_profile_request_is_current(request.expected_panel_revision):
+            return
+        outcome = self.controller.handle_ini_recovery_action(request.action)
+        if not outcome.get("succeeded"):
+            self.right_pane.set_model_profile_panel_notice(
+                str(outcome.get("error_message") or outcome.get("error_code") or "復旧操作に失敗しました。")
+            )
+        else:
+            backup_path = outcome.get("backup_path")
+            if backup_path is not None:
+                self.right_pane.set_model_profile_panel_notice(
+                    f"設定ファイルを再作成しました（バックアップ: {backup_path}）。"
+                )
+            else:
+                self.right_pane.set_model_profile_panel_notice("設定とプロファイル状態を復旧しました。")
+        self._sync_model_profile_panel()
+        self.sync_ui_state()
 
     def _model_profile_request_is_current(
         self,
@@ -7078,38 +7331,67 @@ class MainFrame(wx.Frame):
             applied = self.apply_no_model_profile()
             success_message = "プロファイルなし（日本語5母音）を適用しました。"
         else:
-            profile = (
-                self.controller.lookup_model_profile(request.profile_id)
+            ext_profile = (
+                self.controller.profile_store.get_extended_profile(request.profile_id)
                 if self.controller is not None
+                and hasattr(self.controller, "profile_store")
+                and self.controller.profile_store.load_completed
                 else None
             )
-            if profile is None:
-                self._set_model_profile_notice("選択したモデルプロファイルは現在利用できません。")
-                self._sync_model_profile_panel()
-                return
-            item = next(
-                (
-                    item
-                    for item in self.right_pane.get_model_profile_panel_state().items
-                    if item.id == request.profile_id
-                ),
-                None,
-            )
-            if item is None or not item.default_preset_available:
-                self._set_model_profile_notice(
-                    "基準プリセットが見つからないため適用できません。Updateで修復してください。"
+            if ext_profile is not None:
+                item = next(
+                    (
+                        item
+                        for item in self.right_pane.get_model_profile_panel_state().items
+                        if item.id == request.profile_id
+                    ),
+                    None,
                 )
-                return
-            if self.controller is None:
-                return
-            resolution = self.controller.resolve_model_profile_apply(request.profile_id)
-            applied = self._commit_resolved_model_profile(resolution)
-            if not applied:
-                self._set_model_profile_notice(
-                    self._format_model_profile_apply_error(resolution)
+                if item is None or not item.default_preset_available:
+                    self._set_model_profile_notice(
+                        "基準プリセットが見つからないため適用できません。Updateで修復してください。"
+                    )
+                    return
+                applied = self.apply_extended_model_profile(request.profile_id)
+                if not applied:
+                    self._set_model_profile_notice(
+                        "拡張モデルプロファイルを適用できませんでした。現在の状態を保持しています。"
+                    )
+                    return
+                success_message = f"拡張モデルプロファイル「{ext_profile.display_name}」を適用しました。"
+            else:
+                profile = (
+                    self.controller.lookup_model_profile(request.profile_id)
+                    if self.controller is not None
+                    else None
                 )
-                return
-            success_message = f"モデルプロファイル「{profile.display_name}」を適用しました。"
+                if profile is None:
+                    self._set_model_profile_notice("選択したモデルプロファイルは現在利用できません。")
+                    self._sync_model_profile_panel()
+                    return
+                item = next(
+                    (
+                        item
+                        for item in self.right_pane.get_model_profile_panel_state().items
+                        if item.id == request.profile_id
+                    ),
+                    None,
+                )
+                if item is None or not item.default_preset_available:
+                    self._set_model_profile_notice(
+                        "基準プリセットが見つからないため適用できません。Updateで修復してください。"
+                    )
+                    return
+                if self.controller is None:
+                    return
+                resolution = self.controller.resolve_model_profile_apply(request.profile_id)
+                applied = self._commit_resolved_model_profile(resolution)
+                if not applied:
+                    self._set_model_profile_notice(
+                        self._format_model_profile_apply_error(resolution)
+                    )
+                    return
+                success_message = f"モデルプロファイル「{profile.display_name}」を適用しました。"
         if not applied:
             self._set_model_profile_notice("モデルプロファイルを適用できませんでした。現在の状態を保持しています。")
             return
@@ -7677,7 +7959,11 @@ class MainFrame(wx.Frame):
             raise AdjustmentContractError("adjustment snapshot base identity mismatch")
         if self._bounded_candidate_enabled():
             return None
-        return resolve_effective_shape_plan(base_input, snapshot)
+        return resolve_effective_shape_plan(
+            base_input,
+            snapshot,
+            logical_vowel_upper_limits=self._current_logical_vowel_upper_limits(),
+        )
 
     @staticmethod
     def _build_adjustment_coalescing_key(
@@ -7787,6 +8073,12 @@ class MainFrame(wx.Frame):
                 )
 
             state.normalize_output_edit_history(normalize_generation_state)
+        before_kind = state.active_profile_kind
+        before_ext_digest = (
+            None
+            if state.extended_profile_snapshot is None
+            else state.extended_profile_snapshot.digest
+        )
         changed = (
             state.redo_output_edit_state()
             if redo
@@ -7804,6 +8096,18 @@ class MainFrame(wx.Frame):
                 },
             )
             return False
+        self._sync_extended_profile_state_from_model_profile_state()
+        after_ext_digest = (
+            None
+            if state.extended_profile_snapshot is None
+            else state.extended_profile_snapshot.digest
+        )
+        profile_mode_changed = (
+            before_kind != state.active_profile_kind
+            or before_ext_digest != after_ext_digest
+        )
+        if profile_mode_changed:
+            state.final_output_state.invalidate_context()
         current_draft_base = self._build_current_base_timing_plan_input()
         if (
             current_draft_base is not None
@@ -7825,8 +8129,9 @@ class MainFrame(wx.Frame):
             )
             self._active_preset_display_name = resolution.active_preset_display_name
         self._sync_profile_display_names_from_state()
+        self._refresh_logical_vowel_limit_violations()
         self._project_output_edit_controls()
-        self.sync_ui_state(adjustment_only=True)
+        self.sync_ui_state(adjustment_only=not profile_mode_changed)
         if (
             self.controller
             and before_persistent_projection != self._persistent_generation_projection()
@@ -7867,6 +8172,8 @@ class MainFrame(wx.Frame):
             self.ui_state.baseline_preset_display_name = None
             return
         profile = self.controller.lookup_model_profile(profile_id)
+        if profile is None:
+            profile = self.controller.lookup_extended_model_profile(profile_id)
         baseline = self.controller.lookup_generation_preset(baseline_id)
         self.ui_state.active_model_profile_display_name = (
             None if profile is None else profile.display_name
@@ -8099,6 +8406,7 @@ class MainFrame(wx.Frame):
                 finish_edit("rejected", "edit_coalescing_invalid", before=before_value)
                 return
         bounded_candidate_enabled = self._bounded_candidate_enabled()
+        logical_limits = self._current_logical_vowel_upper_limits()
         started = self._queue_selected_event_projection(
             purpose="selected_event_edit",
             base_input=base_input,
@@ -8108,6 +8416,7 @@ class MainFrame(wx.Frame):
                 snapshot,
                 requested_change,
                 defer_automatic_zero_conflicts=bounded_candidate_enabled,
+                logical_vowel_upper_limits=logical_limits,
             ),
             operation_handle=operation_handle,
             payload={
@@ -8171,6 +8480,7 @@ class MainFrame(wx.Frame):
             )
             return
         bounded_candidate_enabled = self._bounded_candidate_enabled()
+        logical_limits = self._current_logical_vowel_upper_limits()
         started = self._queue_selected_event_projection(
             purpose="selected_event_reset",
             base_input=base_input,
@@ -8180,6 +8490,7 @@ class MainFrame(wx.Frame):
                 snapshot,
                 reset_selected_event_adjustment(snapshot, base_event_index),
                 defer_automatic_zero_conflicts=bounded_candidate_enabled,
+                logical_vowel_upper_limits=logical_limits,
             ),
             operation_handle=operation_handle,
             payload={
@@ -8251,6 +8562,12 @@ class MainFrame(wx.Frame):
         if resolution.resolution is None:
             return False
         resolved = resolution.resolution
+        was_extended = self.ui_state.active_profile_kind == "extended"
+        target_profile_kind = (
+            "legacy"
+            if resolved.model_profile_state.active_model_profile_id is not None
+            else "none"
+        )
         current_state = self.ui_state.generation_state
         upper_changed = (
             self.ui_state.resolved_morph_upper_limit != resolved.morph_upper_limit
@@ -8261,8 +8578,9 @@ class MainFrame(wx.Frame):
             resolved_morph_name_set_id=resolved.morph_name_set.set_id,
         )
         output_changed = candidate_generation != current_state
-        profile_changed = self.ui_state.model_profile_state != (
-            resolved.model_profile_state
+        profile_changed = (
+            was_extended
+            or self.ui_state.model_profile_state != resolved.model_profile_state
         )
         if not upper_changed and not output_changed and not profile_changed:
             self._active_preset_display_name = resolved.active_preset_display_name
@@ -8272,9 +8590,22 @@ class MainFrame(wx.Frame):
             self.ui_state.baseline_preset_display_name = (
                 resolved.baseline_preset_display_name
             )
+            if (
+                self.controller is not None
+                and self.ui_state.ini_status == "missing"
+                and self.ui_state.save_blocked
+            ):
+                create_res = self.controller.create_initial_ini_from_current_state()
+                if create_res.succeeded:
+                    self.sync_ui_state()
             return True
 
         if upper_changed:
+            self.ui_state.active_profile_kind = target_profile_kind
+            self.ui_state.resolved_extended_profile = None
+            self.ui_state.extended_profile_snapshot = None
+            self.ui_state.extended_output_binding = None
+            self.ui_state.logical_vowel_limit_violations = ()
             self.ui_state.resolved_morph_upper_limit = resolved.morph_upper_limit
             self._projection_guard = True
             try:
@@ -8311,8 +8642,11 @@ class MainFrame(wx.Frame):
                 if snapshot is None:
                     snapshot = empty_adjustment_snapshot(build_base_plan_identity(base_input))
                 try:
-                    sync_context = build_ui_sync_context(base_input, snapshot,
-                        defer_resolution=self._bounded_candidate_enabled())
+                    sync_context = build_ui_sync_context(
+                        base_input,
+                        snapshot,
+                        defer_resolution=self._bounded_candidate_enabled(),
+                    )
                     candidate_output = OutputEditState(
                         base_plan_identity=sync_context.base_plan_identity,
                         adjustment_snapshot=snapshot,
@@ -8330,6 +8664,11 @@ class MainFrame(wx.Frame):
                 self.ui_state.generation_state = candidate_generation
                 self.ui_state.model_profile_state = resolved.model_profile_state
                 self.ui_state.clear_adjustment_history()
+            self.ui_state.active_profile_kind = target_profile_kind
+            self.ui_state.resolved_extended_profile = None
+            self.ui_state.extended_profile_snapshot = None
+            self.ui_state.extended_output_binding = None
+            self.ui_state.logical_vowel_limit_violations = ()
             self.ui_state.resolved_morph_upper_limit = resolved.morph_upper_limit
             self.ui_state.active_model_profile_display_name = (
                 resolved.active_profile_display_name
@@ -8346,7 +8685,15 @@ class MainFrame(wx.Frame):
             if self.ui_state.analysis_result_valid:
                 self.ui_state.initialize_output_edit_draft_baseline()
             self._project_generation_controls()
-            self.sync_ui_state(adjustment_only=True)
+            self.sync_ui_state(adjustment_only=not was_extended)
+        if (
+            self.controller is not None
+            and self.ui_state.ini_status == "missing"
+            and self.ui_state.save_blocked
+        ):
+            create_res = self.controller.create_initial_ini_from_current_state()
+            if create_res.succeeded:
+                self.sync_ui_state()
         if request_save and self.controller:
             self.controller.request_settings_save()
         return True
@@ -8369,8 +8716,16 @@ class MainFrame(wx.Frame):
                 reason_code=("busy" if self.ui_state.is_busy else "controller_unavailable"),
             )
             return False
-        resolution = self.controller.resolve_model_profile_apply(profile_id)
-        changed = self._commit_resolved_model_profile(resolution)
+        if (
+            self.controller is not None
+            and hasattr(self.controller, "profile_store")
+            and self.controller.profile_store.load_completed
+            and self.controller.profile_store.get_extended_profile(profile_id) is not None
+        ):
+            changed = self.apply_extended_model_profile(profile_id)
+        else:
+            resolution = self.controller.resolve_model_profile_apply(profile_id)
+            changed = self._commit_resolved_model_profile(resolution)
         self._finish_debug_operation(
             operation_handle,
             "completed" if changed else "rejected",
@@ -8378,6 +8733,175 @@ class MainFrame(wx.Frame):
             payload={"profile_id": profile_id, "changed": changed},
         )
         return changed
+
+    def _current_logical_vowel_upper_limits(self) -> dict[str, float] | None:
+        snap = getattr(self.ui_state, "extended_profile_snapshot", None)
+        if snap is None:
+            return None
+        return dict(snap.limits.logical_vowel_limits)
+
+    def _sync_extended_profile_state_from_model_profile_state(self) -> None:
+        state = self.ui_state
+        profile_state = (
+            state.draft_model_profile_state
+            if state.output_edit_draft_dirty
+            else state.model_profile_state
+        )
+        profile_id = profile_state.active_model_profile_id
+        if profile_id is None:
+            state.active_profile_kind = "none"
+            state.resolved_extended_profile = None
+            state.extended_profile_snapshot = None
+            state.extended_output_binding = None
+            return
+        if self.controller is not None:
+            ext_profile = self.controller.lookup_extended_model_profile(profile_id)
+            if ext_profile is not None:
+                resolved_ext = self.controller.resolve_extended_profile_for_apply(
+                    profile_id,
+                    application_base_morph_upper_limit=state.application_morph_upper_limit,
+                    runtime_baseline_preset_id=profile_state.active_profile_baseline_preset_id,
+                )
+                if resolved_ext is not None:
+                    state.active_profile_kind = "extended"
+                    state.resolved_extended_profile = resolved_ext
+                    state.extended_profile_snapshot = resolved_ext.snapshot
+                    state.extended_output_binding = None
+                    state.resolved_morph_upper_limit = resolved_ext.snapshot.resolved_g
+                    return
+        state.active_profile_kind = "legacy"
+        state.resolved_extended_profile = None
+        state.extended_profile_snapshot = None
+        state.extended_output_binding = None
+
+    def _refresh_logical_vowel_limit_violations(self) -> None:
+        limits = self._current_logical_vowel_upper_limits()
+        if not limits:
+            self.ui_state.logical_vowel_limit_violations = ()
+            return
+        timing_plan = self.ui_state.current_timing_plan
+        if timing_plan is None or not getattr(timing_plan, "timeline", None):
+            self.ui_state.logical_vowel_limit_violations = ()
+            return
+        event_vowels = tuple(event.vowel for event in timing_plan.timeline)
+        from gui_wx.app_controller import AppController
+
+        self.ui_state.logical_vowel_limit_violations = (
+            AppController.detect_manual_logical_vowel_limit_violations(
+                self.ui_state.current_adjustment_snapshot,
+                limits,
+                event_vowels=event_vowels,
+            )
+        )
+
+    def _on_profile_draft_state_changed(self, active: bool) -> None:
+        self.ui_state.profile_draft_active = bool(active)
+        self._sync_model_profile_panel()
+        self.update_action_states()
+
+    def apply_extended_model_profile(self, profile_id: str) -> bool:
+        if self.controller is None or self.ui_state.is_busy:
+            return False
+        if self._reject_unapplied_output_edit():
+            return False
+        resolved_ext = self.controller.resolve_extended_profile_for_apply(profile_id)
+        if resolved_ext is None:
+            return False
+        snapshot = resolved_ext.snapshot
+        preset_items = self._preset_store_items()
+        baseline_obj = next(
+            (item for item in preset_items if item.id == snapshot.baseline_preset_id),
+            None,
+        )
+        baseline_name = (
+            baseline_obj.display_name
+            if baseline_obj is not None
+            else snapshot.baseline_preset_id
+        )
+        old_snapshot = self.ui_state.extended_profile_snapshot
+        from gui_wx.app_controller import AppController
+
+        change_kind = AppController.classify_extended_profile_change(old_snapshot, snapshot)
+
+        new_profile_state = ModelProfileState(
+            active_model_profile_id=snapshot.profile_id,
+            active_profile_baseline_preset_id=snapshot.baseline_preset_id,
+            resolution_status=(
+                ModelProfileResolutionStatus.FALLBACK_PROFILE_DEFAULT
+                if resolved_ext.fallback_used
+                else ModelProfileResolutionStatus.RESOLVED
+            ),
+            resolution_reason_code=resolved_ext.fallback_reason,
+        )
+        candidate_generation = GenerationState(
+            generation_settings=snapshot.generation_settings,
+            active_preset_id=None,
+            resolved_morph_name_set_id="builtin:japanese-vowels",
+        )
+        base_input = self._build_current_base_timing_plan_input()
+        if (
+            base_input is not None
+            and self.ui_state.analysis_result_valid
+            and not self.ui_state.analysis_pending_rebuild
+        ):
+            adj_snapshot = self.ui_state.current_adjustment_snapshot
+            if adj_snapshot is None:
+                adj_snapshot = empty_adjustment_snapshot(build_base_plan_identity(base_input))
+            try:
+                sync_context = build_ui_sync_context(
+                    base_input,
+                    adj_snapshot,
+                    defer_resolution=self._bounded_candidate_enabled(),
+                    logical_vowel_upper_limits=dict(snapshot.limits.logical_vowel_limits),
+                )
+                candidate_output = OutputEditState(
+                    base_plan_identity=sync_context.base_plan_identity,
+                    adjustment_snapshot=adj_snapshot,
+                    generation_state=candidate_generation,
+                    morph_upper_limit=snapshot.resolved_g,
+                )
+            except (AdjustmentContractError, TypeError, ValueError):
+                return False
+            if not self.ui_state.commit_output_edit_state(
+                candidate_output,
+                model_profile_state=new_profile_state,
+            ):
+                return False
+        else:
+            self.ui_state.generation_state = candidate_generation
+            self.ui_state.model_profile_state = new_profile_state
+            self.ui_state.clear_adjustment_history()
+
+        self.ui_state.active_profile_kind = "extended"
+        self.ui_state.resolved_extended_profile = resolved_ext
+        self.ui_state.extended_profile_snapshot = snapshot
+        self.ui_state.extended_output_binding = None
+        self.ui_state.generation_state = candidate_generation
+        self.ui_state.model_profile_state = new_profile_state
+        self.ui_state.resolved_morph_upper_limit = snapshot.resolved_g
+        self.ui_state.active_model_profile_display_name = snapshot.profile_display_name
+        self.ui_state.baseline_preset_display_name = baseline_name
+        self._active_preset_display_name = None
+
+        self._projection_guard = True
+        try:
+            self.set_morph_upper_limit(snapshot.resolved_g)
+        finally:
+            self._projection_guard = False
+
+        self._refresh_logical_vowel_limit_violations()
+        self.ui_state.final_output_state.invalidate_context()
+        if self.ui_state.analysis_result_valid:
+            self.ui_state.initialize_output_edit_draft_baseline()
+        self._project_generation_controls()
+
+        if self.ui_state.ini_status == "missing":
+            self.controller.create_initial_ini_from_current_state()
+        else:
+            self.controller.request_settings_save()
+
+        self.sync_ui_state(adjustment_only=(change_kind == "transform_only"))
+        return True
 
     def apply_no_model_profile(self) -> bool:
         operation_handle = self._begin_debug_operation(
@@ -8687,12 +9211,17 @@ class MainFrame(wx.Frame):
             )
             try:
                 effective_plan = (None if self._bounded_candidate_enabled() else
-                                  resolve_effective_shape_plan(candidate_base, snapshot))
+                                  resolve_effective_shape_plan(
+                                      candidate_base,
+                                      snapshot,
+                                      logical_vowel_upper_limits=self._current_logical_vowel_upper_limits(),
+                                  ))
                 sync_context = build_ui_sync_context(
                     candidate_base,
                     snapshot,
                     effective_plan_hint=effective_plan,
                     defer_resolution=self._bounded_candidate_enabled(),
+                    logical_vowel_upper_limits=self._current_logical_vowel_upper_limits(),
                 )
                 candidate_output = OutputEditState(
                     base_plan_identity=sync_context.base_plan_identity,
@@ -10837,6 +11366,18 @@ class MainFrame(wx.Frame):
         baseline_preset_display_name: str | None = None,
         resolved_morph_upper_limit: float | None = None,
         whisper_model_selection_state: WhisperModelSelectionState | None = None,
+        active_profile_kind: str = "none",
+        resolved_extended_profile=None,
+        extended_profile_snapshot=None,
+        application_morph_upper_limit: float | None = None,
+        application_morph_upper_limit_source: str = "default",
+        ini_status: str = "ok",
+        ini_raw_bytes_sha256: str | None = None,
+        save_blocked: bool = False,
+        save_blocked_reason: str | None = None,
+        preserved_raw_profile_id: str | None = None,
+        preserved_raw_baseline_preset_id: str | None = None,
+        can_persist_unrelated_settings: bool = True,
     ):
         """
         [MS13-B4] 起動時の設定反映。
@@ -10911,6 +11452,33 @@ class MainFrame(wx.Frame):
                 )
                 self.ui_state.active_model_profile_display_name = None
                 self.ui_state.baseline_preset_display_name = None
+            self.ui_state.active_profile_kind = (
+                active_profile_kind
+                if active_profile_kind in ("none", "legacy", "extended")
+                else "none"
+            )
+            self.ui_state.resolved_extended_profile = resolved_extended_profile
+            self.ui_state.extended_profile_snapshot = extended_profile_snapshot
+            self.ui_state.extended_output_binding = None
+            self.ui_state.application_morph_upper_limit = float(
+                application_morph_upper_limit
+                if application_morph_upper_limit is not None
+                else settings.get("application_morph_upper_limit", limit)
+            )
+            self.ui_state.application_morph_upper_limit_source = str(
+                application_morph_upper_limit_source
+            )
+            self.ui_state.ini_status = str(ini_status)
+            self.ui_state.ini_raw_bytes_sha256 = ini_raw_bytes_sha256
+            self.ui_state.save_blocked = bool(save_blocked)
+            self.ui_state.save_blocked_reason = save_blocked_reason
+            self.ui_state.preserved_raw_profile_id = preserved_raw_profile_id
+            self.ui_state.preserved_raw_baseline_preset_id = (
+                preserved_raw_baseline_preset_id
+            )
+            self.ui_state.can_persist_unrelated_settings = bool(
+                can_persist_unrelated_settings
+            )
             self._active_preset_display_name = active_preset_display_name
             self.set_closing_hold_frames(
                 generation_state.generation_settings.closing_hold_frames
@@ -11071,6 +11639,9 @@ class MainFrame(wx.Frame):
             self.sync_ui_state(adjustment_only=True)
         else:
             state.resolved_morph_upper_limit = candidate_upper
+            if state.model_profile_state.active_model_profile_id is None:
+                state.application_morph_upper_limit = candidate_upper
+                state.application_morph_upper_limit_source = "saved"
             state.clear_output_diagnostics_state()
             if state.status_key == StatusKey.ANALYSIS_CANCELLED:
                 state.status_key = (

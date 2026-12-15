@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 from typing import Iterable
@@ -345,3 +346,82 @@ def empty_adjustment_snapshot(
         base_plan_identity=base_plan_identity,
         adjustments=(),
     )
+
+
+@dataclass(frozen=True)
+class LogicalVowelLimitViolation:
+    base_event_index: int
+    vowel: str
+    peak_value: float
+    effective_upper_limit: float
+
+
+def validate_manual_peak_against_logical_limit(
+    vowel: str,
+    peak_value: float | None,
+    logical_vowel_upper_limits: Mapping[str, float] | None,
+    *,
+    base_event_index: int | None = None,
+) -> None:
+    if logical_vowel_upper_limits is None or peak_value is None:
+        return
+    from .extended_model_profiles import validate_logical_vowel_upper_limits
+
+    normalized_limits = validate_logical_vowel_upper_limits(logical_vowel_upper_limits)
+    normalized_peak = _require_finite_non_negative(peak_value, "peak_value")
+    effective_limit = normalized_limits.get(vowel)
+    if effective_limit is None:
+        return
+    if normalized_peak > effective_limit:
+        raise AdjustmentContractError(
+            f"manual peak_value {normalized_peak} exceeds logical upper limit {effective_limit} for vowel {vowel!r}",
+            safe_code="manual_peak_exceeds_logical_limit",
+            safe_field_code="peak_value",
+            event_index=base_event_index,
+            safe_phase="logical_vowel_limits",
+            safe_details={
+                "vowel": vowel,
+                "peak_value": normalized_peak,
+                "effective_upper_limit": effective_limit,
+            },
+        )
+
+
+def find_adjustment_logical_limit_violations(
+    adjustments: AdjustmentLayerSnapshot | Sequence[EventAdjustment] | None,
+    event_vowels: Sequence[str],
+    logical_vowel_upper_limits: Mapping[str, float] | None,
+) -> tuple[LogicalVowelLimitViolation, ...]:
+    if logical_vowel_upper_limits is None or adjustments is None:
+        return ()
+    from .extended_model_profiles import validate_logical_vowel_upper_limits
+
+    normalized_limits = validate_logical_vowel_upper_limits(logical_vowel_upper_limits)
+    if isinstance(adjustments, AdjustmentLayerSnapshot):
+        items: Sequence[EventAdjustment] = adjustments.adjustments
+    else:
+        items = tuple(adjustments)
+
+    violations: list[LogicalVowelLimitViolation] = []
+    for item in sorted(items, key=lambda value: value.base_event_index):
+        if not isinstance(item, EventAdjustment):
+            continue
+        if item.peak_value is None:
+            continue
+        index = item.base_event_index
+        if not (0 <= index < len(event_vowels)):
+            continue
+        vowel = event_vowels[index]
+        effective_limit = normalized_limits.get(vowel)
+        if effective_limit is None:
+            continue
+        if item.peak_value > effective_limit:
+            violations.append(
+                LogicalVowelLimitViolation(
+                    base_event_index=index,
+                    vowel=vowel,
+                    peak_value=item.peak_value,
+                    effective_upper_limit=effective_limit,
+                )
+            )
+    return tuple(violations)

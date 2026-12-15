@@ -19,7 +19,7 @@ class AppVersionTests(unittest.TestCase):
         with patch("app_version.resolve_installed_version", return_value="0.4.0.0") as mocked:
             version = resolve_app_version()
 
-        self.assertEqual(version, "1.0.0")
+        self.assertEqual(version, "1.3.0")
         mocked.assert_called_once()
 
     def test_resolve_app_version_falls_back_to_pyproject_version(self) -> None:
@@ -34,13 +34,13 @@ class AppVersionTests(unittest.TestCase):
 
     def test_resolve_pyproject_version_reads_project_version(self) -> None:
         version = resolve_pyproject_version(Path(__file__).resolve().parents[1] / "pyproject.toml")
-        self.assertEqual(version, "1.0.0")
+        self.assertEqual(version, "1.3.0")
 
     def test_resolve_app_version_uses_frozen_project_resource(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             bundle_root = Path(temp_dir)
             (bundle_root / "pyproject.toml").write_text(
-                '[project]\nname = "mmd-autolip-tool"\nversion = "1.0.0"\n',
+                '[project]\nname = "mmd-autolip-tool"\nversion = "1.3.0"\n',
                 encoding="utf-8",
             )
             with (
@@ -49,7 +49,7 @@ class AppVersionTests(unittest.TestCase):
             ):
                 version = resolve_app_version()
 
-        self.assertEqual(version, "1.0.0")
+        self.assertEqual(version, "1.3.0")
 
     def test_implicit_project_resource_rejects_other_project(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

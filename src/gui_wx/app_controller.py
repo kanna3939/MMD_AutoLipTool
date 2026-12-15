@@ -34,6 +34,13 @@ from src.core.generation_presets import (
     GenerationSettings,
     PresetMutationResult,
 )
+from src.core.extended_model_profiles import (
+    ExtendedModelProfile,
+    ExtendedProfileContractError,
+    ExtendedProfileSnapshot,
+    ResolvedExtendedModelProfile,
+    resolve_extended_model_profile,
+)
 from src.core.model_profiles import (
     ModelProfile,
     ProfileGenerationOverrides,
@@ -42,10 +49,16 @@ from src.core.model_profiles import (
 )
 from src.core.model_profile_state import (
     ModelProfileResolutionResult,
+    ModelProfileResolutionStatus,
+    ModelProfileState,
+    ProfileSessionResolution,
+    ProfileSessionStatus,
     resolve_active_profile_preset_apply,
+    resolve_explicit_no_profile_session,
     resolve_model_profile_apply,
     resolve_no_profile,
     resolve_startup_model_profile,
+    resolve_startup_profile_session,
     validate_generation_preset_mutation,
     validate_model_profile_mutation,
 )
@@ -61,6 +74,7 @@ from src.core.verified_vmd_save import (
     capture_vmd_file_identity,
     validate_vmd_save_target,
 )
+from src.core.event_adjustment import find_adjustment_logical_limit_violations
 from src.core.event_adjustment_history import (
     normalize_profile_aware_output_edit_history_state,
 )
@@ -539,6 +553,24 @@ class AppController:
             long_vowel_mode=settings.get("long_vowel_mode", "hold"),
         )
         raw_active_id = settings.get("active_preset_id")
+        app_base_upper = float(
+            settings.get(
+                "application_morph_upper_limit",
+                settings.get("morph_upper_limit", 0.9),
+            )
+        )
+        session_resolution = resolve_startup_profile_session(
+            ini_status=settings_result.ini_status,
+            application_generation_settings=generation_settings,
+            application_morph_upper_limit=app_base_upper,
+            raw_active_preset_id=raw_active_id,
+            raw_active_model_profile_id=settings_result.raw_active_model_profile_id,
+            raw_active_profile_baseline_preset_id=(
+                settings_result.raw_active_profile_baseline_preset_id
+            ),
+            profile_load_result=profile_result,
+            preset_load_result=preset_result,
+        )
         profile_resolution = resolve_startup_model_profile(
             application_generation_settings=generation_settings,
             application_morph_upper_limit=settings.get("morph_upper_limit", 0.9),
@@ -554,39 +586,117 @@ class AppController:
         self.startup_preset_result = preset_result
         self.startup_profile_result = profile_result
         self.model_profile_resolution = profile_resolution
+        self.profile_session_resolution = session_resolution
+
+        active_profile_kind = "none"
+        resolved_extended_profile: ResolvedExtendedModelProfile | None = None
+        extended_profile_snapshot: ExtendedProfileSnapshot | None = None
+        if (
+            session_resolution.status is ProfileSessionStatus.RESOLVED_EXTENDED
+            and session_resolution.extended_resolution is not None
+        ):
+            active_profile_kind = "extended"
+            resolved_extended_profile = session_resolution.extended_resolution
+            extended_profile_snapshot = resolved_extended_profile.snapshot
+            effective_gen_settings = extended_profile_snapshot.generation_settings
+            effective_upper = extended_profile_snapshot.resolved_g
+            effective_active_preset_id = None
+            effective_active_preset_name = None
+            effective_profile_display_name = extended_profile_snapshot.profile_display_name
+            baseline_preset_obj = next(
+                (
+                    p
+                    for p in (*preset_result.built_in_presets, *preset_result.user_presets)
+                    if p.id == extended_profile_snapshot.baseline_preset_id
+                ),
+                None,
+            )
+            effective_baseline_display_name = (
+                baseline_preset_obj.display_name
+                if baseline_preset_obj is not None
+                else extended_profile_snapshot.baseline_preset_id
+            )
+            effective_profile_state = ModelProfileState(
+                active_model_profile_id=extended_profile_snapshot.profile_id,
+                active_profile_baseline_preset_id=extended_profile_snapshot.baseline_preset_id,
+                resolution_status=(
+                    ModelProfileResolutionStatus.FALLBACK_PROFILE_DEFAULT
+                    if resolved_extended_profile.fallback_used
+                    else ModelProfileResolutionStatus.RESOLVED
+                ),
+                resolution_reason_code=resolved_extended_profile.fallback_reason,
+            )
+            effective_morph_set_id = "builtin:japanese-vowels"
+        else:
+            resolved = profile_resolution.resolution
+            if resolved.model_profile_state.active_model_profile_id is not None:
+                active_profile_kind = "legacy"
+            effective_gen_settings = resolved.generation_settings
+            effective_upper = resolved.morph_upper_limit
+            effective_active_preset_id = resolved.active_preset_id
+            effective_active_preset_name = resolved.active_preset_display_name
+            effective_profile_display_name = resolved.active_profile_display_name
+            effective_baseline_display_name = resolved.baseline_preset_display_name
+            effective_profile_state = resolved.model_profile_state
+            effective_morph_set_id = resolved.morph_name_set.set_id
+
         resolution = self.preset_store.resolve_active(
-            profile_resolution.resolution.generation_settings,
-            profile_resolution.resolution.active_preset_id,
+            effective_gen_settings,
+            effective_active_preset_id,
         )
         self.active_preset_resolution = resolution
-        resolved = profile_resolution.resolution
-        settings["morph_upper_limit"] = resolved.morph_upper_limit
-        settings["active_preset_id"] = resolved.active_preset_id
-        settings["active_model_profile_id"] = (
-            resolved.model_profile_state.active_model_profile_id
-        )
-        settings["active_profile_baseline_preset_id"] = (
-            resolved.model_profile_state.active_profile_baseline_preset_id
-        )
-        if profile_resolution.identity_correction_required or whisper_correction_required:
-            self.request_startup_identity_correction_save()
+        settings["morph_upper_limit"] = effective_upper
+        settings["application_morph_upper_limit"] = app_base_upper
+        settings["active_preset_id"] = effective_active_preset_id
+        if not session_resolution.save_blocked:
+            settings["active_model_profile_id"] = (
+                effective_profile_state.active_model_profile_id
+            )
+            settings["active_profile_baseline_preset_id"] = (
+                effective_profile_state.active_profile_baseline_preset_id
+            )
+            if (
+                session_resolution.identity_correction_required
+                or profile_resolution.identity_correction_required
+                or whisper_correction_required
+            ):
+                self.request_startup_identity_correction_save()
         self._startup_state = {
             "settings": settings,
             "generation_state": GenerationState(
-                generation_settings=resolved.generation_settings,
-                active_preset_id=resolved.active_preset_id,
-                resolved_morph_name_set_id=resolved.morph_name_set.set_id,
+                generation_settings=effective_gen_settings,
+                active_preset_id=effective_active_preset_id,
+                resolved_morph_name_set_id=effective_morph_set_id,
             ),
-            "active_preset_display_name": resolved.active_preset_display_name,
-            "model_profile_state": resolved.model_profile_state,
-            "active_model_profile_display_name": resolved.active_profile_display_name,
-            "baseline_preset_display_name": resolved.baseline_preset_display_name,
-            "resolved_morph_upper_limit": resolved.morph_upper_limit,
+            "active_preset_display_name": effective_active_preset_name,
+            "model_profile_state": effective_profile_state,
+            "active_model_profile_display_name": effective_profile_display_name,
+            "baseline_preset_display_name": effective_baseline_display_name,
+            "resolved_morph_upper_limit": effective_upper,
             "settings_result": settings_result,
             "preset_result": preset_result,
             "profile_result": profile_result,
             "active_preset_resolution": resolution,
             "model_profile_resolution": profile_resolution,
+            "profile_session_resolution": session_resolution,
+            "active_profile_kind": active_profile_kind,
+            "resolved_extended_profile": resolved_extended_profile,
+            "extended_profile_snapshot": extended_profile_snapshot,
+            "application_morph_upper_limit": app_base_upper,
+            "application_morph_upper_limit_source": (
+                settings_result.application_morph_upper_limit_source
+            ),
+            "ini_status": settings_result.ini_status,
+            "ini_raw_bytes_sha256": settings_result.raw_bytes_sha256,
+            "save_blocked": session_resolution.save_blocked,
+            "save_blocked_reason": session_resolution.reason_code,
+            "preserved_raw_profile_id": session_resolution.preserved_raw_profile_id,
+            "preserved_raw_baseline_preset_id": (
+                session_resolution.preserved_raw_baseline_preset_id
+            ),
+            "can_persist_unrelated_settings": (
+                session_resolution.can_persist_unrelated_settings
+            ),
             "whisper_model_selection_state": whisper_state,
         }
         return self._startup_state
@@ -2689,8 +2799,19 @@ class AppController:
             return
         if self._pending_save:
             self.flush_pending_save()
+        if self.view is not None and not self.view.ui_state.can_persist_unrelated_settings:
+            self._reject_whisper_apply_candidate(result.candidate)
+            self._finish_whisper_apply_failure(result.model_key, "settings_load_failed", "INI保護中のため設定を保存できません。")
+            self._finish_whisper_debug_operation(
+                WHISPER_MANAGEMENT_OPERATION_APPLY,
+                result.job_id,
+                "failed",
+                reason_code="ini_persist_blocked",
+                model_key=result.model_key,
+            )
+            return
         settings_result = self.settings_store.load()
-        if settings_result.had_error:
+        if settings_result.had_error or settings_result.ini_status != "ok":
             self._reject_whisper_apply_candidate(result.candidate)
             self._finish_whisper_apply_failure(result.model_key, "settings_load_failed", settings_result.load_error or "")
             self._finish_whisper_debug_operation(
@@ -2701,13 +2822,14 @@ class AppController:
                 model_key=result.model_key,
             )
             return
-        settings = dict(settings_result.settings)
-        settings["selected_whisper_model_key"] = result.model_key
-        settings["active_whisper_model_key"] = result.model_key
-        settings["active_whisper_manifest_identity"] = (
-            result.candidate.session.identity.manifest_identity
-        )
-        save_result = self.settings_store.save(settings)
+        updates = {
+            "selected_whisper_model_key": result.model_key,
+            "active_whisper_model_key": result.model_key,
+            "active_whisper_manifest_identity": (
+                result.candidate.session.identity.manifest_identity
+            ),
+        }
+        save_result = self.settings_store.save_verified_merge(updates)
         if not save_result.succeeded:
             self._reject_whisper_apply_candidate(result.candidate)
             self._finish_whisper_apply_failure(
@@ -2859,11 +2981,11 @@ class AppController:
             loaded_whisper_manifest_identity=None,
         )
         self.view.sync_ui_state(adjustment_only=True)
-        settings_result = self.settings_store.load()
-        if settings_result.had_error:
+        if not self.view.ui_state.can_persist_unrelated_settings:
             return self._finish_whisper_storage_change_failure("settings_load_failed")
-        snapshot = dict(settings_result.settings)
-        snapshot["whisper_models_dir"] = str(root_resolution.resolved_path)
+        settings_result = self.settings_store.load()
+        if settings_result.had_error or settings_result.ini_status != "ok":
+            return self._finish_whisper_storage_change_failure("settings_load_failed")
         try:
             new_store = WhisperModelStore(
                 root_resolution.resolved_path,
@@ -2872,7 +2994,9 @@ class AppController:
             new_runtime = WhisperModelRuntime(catalog=self.whisper_model_catalog)
         except Exception:
             return self._finish_whisper_storage_change_failure("storage_path_invalid")
-        save_result = self.settings_store.save(snapshot)
+        save_result = self.settings_store.save_verified_merge(
+            {"whisper_models_dir": str(root_resolution.resolved_path)}
+        )
         if not save_result.succeeded:
             return self._finish_whisper_storage_change_failure("settings_save_failed")
         self.whisper_model_store = new_store
@@ -3128,6 +3252,8 @@ class AppController:
         self._pending_save = False
         self._pending_settings_save_kind = "none"
         st = self.view.ui_state
+        if not getattr(st, "can_persist_unrelated_settings", True):
+            return
         if save_kind == "identity_only":
             settings_dict = {
                 "active_preset_id": st.generation_state.active_preset_id,
@@ -3160,6 +3286,9 @@ class AppController:
                 "last_wav_dialog_dir": st.last_wav_dialog_dir or "",
                 "last_audio_dialog_dir": st.last_audio_dialog_dir or "",
                 "morph_upper_limit": st.resolved_morph_upper_limit,
+                "application_morph_upper_limit": float(
+                    getattr(st, "application_morph_upper_limit", st.resolved_morph_upper_limit)
+                ),
                 "closing_hold_frames": generation_settings.closing_hold_frames,
                 "closing_softness_frames": generation_settings.closing_softness_frames,
                 "long_vowel_mode": generation_settings.long_vowel_mode,
@@ -3180,8 +3309,16 @@ class AppController:
                     st.whisper_model_selection.active_manifest_identity
                 ),
             }
-        
-        result = self.settings_store.save(settings_dict)
+
+        if getattr(st, "save_blocked", False):
+            settings_dict.pop("active_model_profile_id", None)
+            settings_dict.pop("active_profile_baseline_preset_id", None)
+            result = self.settings_store.save_verified_merge(
+                settings_dict,
+                provided_keys=set(settings_dict),
+            )
+        else:
+            result = self.settings_store.save(settings_dict)
         if not result.succeeded:
             if not is_closing and not self._first_save_failure:
                 self._first_save_failure = True
@@ -3539,6 +3676,27 @@ class AppController:
             status="requested",
         )
 
+        if (
+            st.save_blocked
+            or st.profile_draft_active
+            or bool(st.logical_vowel_limit_violations)
+        ):
+            block_reason = (
+                st.save_blocked_reason
+                or (
+                    "profile_draft_active"
+                    if st.profile_draft_active
+                    else "logical_vowel_limit_violation"
+                )
+            )
+            self._record_view_debug_action(
+                "vmd_save_blocked",
+                payload={"reason": block_reason},
+                status="blocked",
+            )
+            self.update_status("VMD保存不可")
+            return False
+
         gate = self._capture_shared_vmd_save_gate()
         if gate is None:
             self.update_status("共有最終出力を準備中です。完了後にVMD保存を再実行してください。")
@@ -3677,6 +3835,8 @@ class AppController:
 
         job_id = operation.job_id
         try:
+            state = self.view.ui_state if self.view is not None else None
+            ext_binding = getattr(state, "extended_output_binding", None)
             request = VerifiedVmdSaveRequest(
                 job_id=job_id,
                 context=current_context,
@@ -3691,6 +3851,7 @@ class AppController:
                 overwrite_authorized=existing_identity is not None,
                 expected_existing_file_identity=existing_identity,
                 protected_paths=(),
+                extended_output_binding=ext_binding,
             )
             validate_vmd_save_target(request)
             lease = SaveCommitLease(
@@ -3734,7 +3895,12 @@ class AppController:
         if self.view is None:
             return None
         state = self.view.ui_state
-        if state.is_busy:
+        if (
+            state.is_busy
+            or state.save_blocked
+            or state.profile_draft_active
+            or bool(state.logical_vowel_limit_violations)
+        ):
             return None
         context = state.final_output_state.current_context
         snapshot = getattr(self.view, "_shared_final_output_diagnostics", None)
@@ -3746,6 +3912,8 @@ class AppController:
             or not snapshot.save_state_fingerprint
         ):
             return None
+        ext_snapshot = getattr(state, "extended_profile_snapshot", None)
+        ext_binding = getattr(state, "extended_output_binding", None)
         inputs = VerifiedVmdSaveGateInputs(
             current_lifecycle_signature=(
                 self.view._capture_final_output_lifecycle_signature()
@@ -3767,6 +3935,10 @@ class AppController:
             ),
             expected_cleanup_application_binding_digest=(
                 state.final_output_state.expected_cleanup_application_binding_digest
+            ),
+            extended_output_binding=ext_binding,
+            expected_extended_profile_snapshot_digest=(
+                None if ext_snapshot is None else ext_snapshot.digest
             ),
         )
         if inputs.current_lifecycle_signature != context.lifecycle_signature:
@@ -3962,6 +4134,8 @@ class AppController:
                 if callable(request_shared):
                     request_shared()
             return None
+        ext_snapshot = getattr(state, "extended_profile_snapshot", None)
+        ext_binding = getattr(state, "extended_output_binding", None)
         return evaluate_shared_save_gate(
             context=context,
             diagnostics_snapshot=snapshot,
@@ -3983,6 +4157,10 @@ class AppController:
             ),
             expected_cleanup_application_binding_digest=(
                 state.final_output_state.expected_cleanup_application_binding_digest
+            ),
+            extended_output_binding=ext_binding,
+            expected_extended_profile_snapshot_digest=(
+                None if ext_snapshot is None else ext_snapshot.digest
             ),
         )
 
@@ -4441,6 +4619,16 @@ class AppController:
             None,
         )
 
+    def lookup_extended_model_profile(
+        self,
+        profile_id: str,
+    ) -> ExtendedModelProfile | None:
+        if type(profile_id) is not str or not profile_id:
+            return None
+        if not self.profile_store.load_completed:
+            return None
+        return self.profile_store.get_extended_profile(profile_id)
+
     def _loaded_profile_and_preset_tuples(self):
         profile_result = self.profile_store.last_load_result
         if profile_result is None:
@@ -4489,6 +4677,8 @@ class AppController:
         profile_result = replace(
             profile_result,
             user_profiles=self.profile_store.user_profiles,
+            extended_profiles=self.profile_store.extended_profiles,
+            all_profiles=self.profile_store.all_profiles,
         )
         preset_result = self.preset_store.last_load_result
         if preset_result is None:
@@ -4514,6 +4704,8 @@ class AppController:
         profile_result = replace(
             profile_result,
             user_profiles=self.profile_store.user_profiles,
+            extended_profiles=self.profile_store.extended_profiles,
+            all_profiles=self.profile_store.all_profiles,
         )
         preset_result = self.preset_store.last_load_result
         if preset_result is None:
@@ -4593,6 +4785,8 @@ class AppController:
                 return output_state, profile_state
 
             profile = next((item for item in profiles if item.id == profile_id), None)
+            if profile is None and hasattr(self.profile_store, "get_extended_profile"):
+                profile = self.profile_store.get_extended_profile(profile_id)
             baseline = next(
                 (
                     item
@@ -4603,6 +4797,24 @@ class AppController:
             )
             if profile is None or baseline is None:
                 return None
+            if isinstance(profile, ExtendedModelProfile):
+                try:
+                    ext_resolved = resolve_extended_model_profile(
+                        profile,
+                        presets,
+                        self.view.ui_state.application_morph_upper_limit,
+                        runtime_baseline_preset_id=baseline.id,
+                        profile_schema=self.profile_store.schema_version,
+                    )
+                except ExtendedProfileContractError:
+                    return None
+                generation_state = output_state.generation_state
+                if (
+                    generation_state.generation_settings != ext_resolved.snapshot.generation_settings
+                    or generation_state.active_preset_id is not None
+                ):
+                    return None
+                return output_state, profile_state
             profile_for_baseline = replace(profile, default_preset_id=baseline.id)
             resolution = resolve_model_profile_apply(
                 requested_profile_id=profile_for_baseline.id,
@@ -4764,6 +4976,13 @@ class AppController:
         return result
 
     def delete_model_profile(self, profile_id: str) -> ProfileMutationResult:
+        existing_any = (
+            self.profile_store.get_any_profile(profile_id)
+            if self.profile_store.load_completed
+            else None
+        )
+        if isinstance(existing_any, ExtendedModelProfile):
+            return self.delete_extended_model_profile(profile_id)
         profile_result, guard = self._profile_mutation_guard(
             "delete",
             profile_id,
@@ -4782,6 +5001,315 @@ class AppController:
         if result.succeeded:
             self._adopt_history_candidate(candidate_history)
         return result
+
+    def create_extended_model_profile(
+        self,
+        candidate_profile: ExtendedModelProfile,
+    ) -> ProfileMutationResult:
+        if not isinstance(candidate_profile, ExtendedModelProfile):
+            return self._profile_invalid_input_result("create")
+        presets = tuple(self.preset_store.built_in_presets) + tuple(self.preset_store.user_presets)
+        if not any(p.id == candidate_profile.default_preset_id for p in presets):
+            return ProfileMutationResult(
+                operation="create",
+                succeeded=False,
+                user_profiles=self.profile_store.user_profiles,
+                mutation_available=self.profile_store.mutation_available,
+                error_code="preset_reference_not_found",
+                error_message="profile default preset reference was not found",
+                extended_profiles=self.profile_store.extended_profiles,
+                all_profiles=self.profile_store.all_profiles,
+                schema_version=self.profile_store.schema_version,
+            )
+        return self.profile_store.create_extended(candidate_profile)
+
+    def update_extended_model_profile(
+        self,
+        candidate_profile: ExtendedModelProfile,
+    ) -> ProfileMutationResult:
+        if not isinstance(candidate_profile, ExtendedModelProfile):
+            return self._profile_invalid_input_result("update")
+        if (
+            self.view is not None
+            and self.view.ui_state.model_profile_state.active_model_profile_id
+            == candidate_profile.id
+        ):
+            return ProfileMutationResult(
+                operation="update",
+                succeeded=False,
+                user_profiles=self.profile_store.user_profiles,
+                mutation_available=self.profile_store.mutation_available,
+                error_code="active_profile_locked",
+                error_message="active extended profile cannot be updated while active",
+                extended_profiles=self.profile_store.extended_profiles,
+                all_profiles=self.profile_store.all_profiles,
+                schema_version=self.profile_store.schema_version,
+            )
+        presets = tuple(self.preset_store.built_in_presets) + tuple(self.preset_store.user_presets)
+        if not any(p.id == candidate_profile.default_preset_id for p in presets):
+            return ProfileMutationResult(
+                operation="update",
+                succeeded=False,
+                user_profiles=self.profile_store.user_profiles,
+                mutation_available=self.profile_store.mutation_available,
+                error_code="preset_reference_not_found",
+                error_message="profile default preset reference was not found",
+                extended_profiles=self.profile_store.extended_profiles,
+                all_profiles=self.profile_store.all_profiles,
+                schema_version=self.profile_store.schema_version,
+            )
+        result = self.profile_store.update_extended(candidate_profile)
+        if result.succeeded:
+            candidate_history = self._build_history_candidate_for_collections(
+                self.profile_store.all_profiles,
+                presets,
+            )
+            self._adopt_history_candidate(candidate_history)
+        return result
+
+    def delete_extended_model_profile(self, profile_id: str) -> ProfileMutationResult:
+        active_id = (
+            self.view.ui_state.model_profile_state.active_model_profile_id
+            if self.view is not None
+            else None
+        )
+        if active_id == profile_id:
+            return ProfileMutationResult(
+                operation="delete",
+                succeeded=False,
+                user_profiles=self.profile_store.user_profiles,
+                mutation_available=self.profile_store.mutation_available,
+                error_code="active_profile_locked",
+                error_message="active model profile is locked until it is inactive",
+                extended_profiles=self.profile_store.extended_profiles,
+                all_profiles=self.profile_store.all_profiles,
+                schema_version=self.profile_store.schema_version,
+            )
+        result = self.profile_store.delete_extended(profile_id)
+        if result.succeeded:
+            presets = tuple(self.preset_store.built_in_presets) + tuple(self.preset_store.user_presets)
+            candidate_history = self._build_history_candidate_for_collections(
+                self.profile_store.all_profiles,
+                presets,
+            )
+            self._adopt_history_candidate(candidate_history)
+        return result
+
+    def create_initial_ini_from_current_state(self):
+        """Create initial INI from current UiState and clear missing-INI save block."""
+        init_settings = SettingsStore.default_settings()
+        if self.view is not None:
+            st = self.view.ui_state
+            init_settings["application_morph_upper_limit"] = st.application_morph_upper_limit
+            init_settings["morph_upper_limit"] = st.resolved_morph_upper_limit
+            init_settings["active_model_profile_id"] = (
+                st.model_profile_state.active_model_profile_id
+            )
+            init_settings["active_profile_baseline_preset_id"] = (
+                st.model_profile_state.active_profile_baseline_preset_id
+            )
+        save_res = self.settings_store.create_initial(init_settings)
+        if save_res.succeeded and self.view is not None:
+            reloaded = self.settings_store.load()
+            st = self.view.ui_state
+            st.ini_status = "ok"
+            st.ini_raw_bytes_sha256 = reloaded.raw_bytes_sha256
+            st.save_blocked = False
+            st.save_blocked_reason = None
+            st.can_persist_unrelated_settings = True
+            st.preserved_raw_profile_id = None
+            st.preserved_raw_baseline_preset_id = None
+        return save_res
+
+    def resolve_extended_profile_for_apply(
+        self,
+        profile_id: str,
+        *,
+        application_base_morph_upper_limit: float | None = None,
+        runtime_baseline_preset_id: str | None = None,
+    ) -> ResolvedExtendedModelProfile | None:
+        profile = self.profile_store.get_extended_profile(profile_id)
+        if profile is None:
+            return None
+        presets = tuple(self.preset_store.built_in_presets) + tuple(self.preset_store.user_presets)
+        base_g = (
+            float(application_base_morph_upper_limit)
+            if application_base_morph_upper_limit is not None
+            else float(
+                self.view.ui_state.application_morph_upper_limit
+                if self.view is not None
+                else 0.9
+            )
+        )
+        try:
+            return resolve_extended_model_profile(
+                profile,
+                presets,
+                base_g,
+                runtime_baseline_preset_id=runtime_baseline_preset_id,
+                profile_schema=self.profile_store.schema_version,
+            )
+        except ExtendedProfileContractError:
+            return None
+
+    def persist_unrelated_settings_safely(
+        self,
+        patch: dict[str, object],
+    ):
+        """Persist unrelated UI settings (e.g., theme) without erasing preserved raw profile IDs."""
+        state = self.view.ui_state if self.view is not None else None
+        if state is not None and not state.can_persist_unrelated_settings:
+            from src.core.settings_store import SettingsSaveResult
+
+            return SettingsSaveResult(
+                attempted=False,
+                succeeded=False,
+                settings_path=self.settings_store.settings_path,
+                save_disabled=self.settings_store.save_disabled,
+                first_failure_in_session=False,
+                error_message="INI recovery is required before saving settings",
+                error_code="ini_recovery_required",
+            )
+        safe_patch = {
+            k: v
+            for k, v in patch.items()
+            if k not in ("active_model_profile_id", "active_profile_baseline_preset_id")
+        }
+        return self.settings_store.save_verified_merge(
+            safe_patch,
+            provided_keys=set(safe_patch),
+        )
+
+    def handle_ini_recovery_action(self, action: str) -> dict[str, object]:
+        """Handle explicit INI/profile recovery actions from RightPane."""
+        state = self.view.ui_state if self.view is not None else None
+        if action == "select_no_profile":
+            base_settings = SettingsStore.default_settings()
+            if state is not None:
+                base_settings["application_morph_upper_limit"] = state.application_morph_upper_limit
+                base_settings["morph_upper_limit"] = state.application_morph_upper_limit
+            base_settings["active_model_profile_id"] = None
+            base_settings["active_profile_baseline_preset_id"] = None
+            if state is not None and state.ini_status == "missing":
+                save_res = self.settings_store.create_initial(base_settings)
+            else:
+                save_res = self.settings_store.save_verified_merge(
+                    {
+                        "active_model_profile_id": None,
+                        "active_profile_baseline_preset_id": None,
+                    },
+                    expected_sha256=(state.ini_raw_bytes_sha256 if state is not None else None),
+                    provided_keys={"active_model_profile_id", "active_profile_baseline_preset_id"},
+                )
+            if not save_res.succeeded:
+                return {"succeeded": False, "error_code": save_res.error_code, "error_message": save_res.error_message}
+            return self._reload_profile_session_after_recovery()
+
+        if action == "recreate_ini_with_backup":
+            base_settings = SettingsStore.default_settings()
+            base_settings["active_model_profile_id"] = None
+            base_settings["active_profile_baseline_preset_id"] = None
+            save_res = self.settings_store.recreate_with_backup(
+                base_settings,
+                expected_sha256=(state.ini_raw_bytes_sha256 if state is not None else None),
+            )
+            if not save_res.succeeded:
+                return {"succeeded": False, "error_code": save_res.error_code, "error_message": save_res.error_message}
+            reloaded = self._reload_profile_session_after_recovery()
+            reloaded["backup_path"] = save_res.backup_path
+            return reloaded
+
+        if action == "clear_unresolved_profile":
+            save_res = self.settings_store.save_verified_merge(
+                {
+                    "active_model_profile_id": None,
+                    "active_profile_baseline_preset_id": None,
+                },
+                provided_keys={"active_model_profile_id", "active_profile_baseline_preset_id"},
+            )
+            if not save_res.succeeded:
+                return {"succeeded": False, "error_code": save_res.error_code, "error_message": save_res.error_message}
+            return self._reload_profile_session_after_recovery()
+
+        if action == "reload_settings":
+            return self._reload_profile_session_after_recovery()
+
+        return {"succeeded": False, "error_code": "unsupported_action", "error_message": action}
+
+    def _reload_profile_session_after_recovery(self) -> dict[str, object]:
+        self._startup_state = None
+        startup = self.load_startup_state()
+        if self.view is not None:
+            st = self.view.ui_state
+            st.ini_status = str(startup.get("ini_status", "ok"))
+            st.ini_raw_bytes_sha256 = startup.get("ini_raw_bytes_sha256")
+            st.save_blocked = bool(startup.get("save_blocked", False))
+            st.save_blocked_reason = startup.get("save_blocked_reason")
+            st.preserved_raw_profile_id = startup.get("preserved_raw_profile_id")
+            st.preserved_raw_baseline_preset_id = startup.get("preserved_raw_baseline_preset_id")
+            st.can_persist_unrelated_settings = bool(
+                startup.get("can_persist_unrelated_settings", True)
+            )
+            st.active_profile_kind = str(startup.get("active_profile_kind", "none"))
+            st.resolved_extended_profile = startup.get("resolved_extended_profile")
+            st.extended_profile_snapshot = startup.get("extended_profile_snapshot")
+            st.application_morph_upper_limit = float(
+                startup.get("application_morph_upper_limit", 0.9)
+            )
+            st.application_morph_upper_limit_source = str(
+                startup.get("application_morph_upper_limit_source", "default")
+            )
+            st.model_profile_state = startup["model_profile_state"]
+            st.generation_state = startup["generation_state"]
+            st.resolved_morph_upper_limit = float(startup["resolved_morph_upper_limit"])
+            st.active_model_profile_display_name = startup.get(
+                "active_model_profile_display_name"
+            )
+            st.baseline_preset_display_name = startup.get("baseline_preset_display_name")
+        return {"succeeded": True, "startup_state": startup}
+
+    @staticmethod
+    def classify_extended_profile_change(
+        old_snapshot: ExtendedProfileSnapshot | None,
+        new_snapshot: ExtendedProfileSnapshot | None,
+    ) -> str:
+        """Classify change between two snapshots: 'none', 'transform_only', or 'logical_reproject'."""
+        if old_snapshot is None and new_snapshot is None:
+            return "none"
+        if old_snapshot is None or new_snapshot is None:
+            return "logical_reproject"
+        if old_snapshot.digest == new_snapshot.digest:
+            return "none"
+        logical_same = (
+            old_snapshot.resolved_g == new_snapshot.resolved_g
+            and dict(old_snapshot.limits.logical_vowel_limits)
+            == dict(new_snapshot.limits.logical_vowel_limits)
+            and old_snapshot.generation_settings == new_snapshot.generation_settings
+        )
+        if logical_same:
+            return "transform_only"
+        return "logical_reproject"
+
+    @staticmethod
+    def detect_manual_logical_vowel_limit_violations(
+        adjustment_snapshot,
+        logical_vowel_limits: dict[str, float] | None,
+        *,
+        event_vowels: tuple[str, ...] | list[str] | None = None,
+    ) -> tuple[str, ...]:
+        """Detect manual peak edits exceeding Lv[v] without mutating or discarding manual history."""
+        if adjustment_snapshot is None or not logical_vowel_limits or not event_vowels:
+            return ()
+        violations = find_adjustment_logical_limit_violations(
+            adjustment_snapshot,
+            event_vowels,
+            logical_vowel_limits,
+        )
+        return tuple(
+            f"イベント#{v.base_event_index}({v.vowel}): "
+            f"手動値 {v.peak_value:.4f} > 上限 {v.effective_upper_limit:.4f}"
+            for v in violations
+        )
 
     def create_generation_preset(
         self,
@@ -4929,9 +5457,19 @@ class AppController:
             operation_handle,
             payload={"file_basename": Path(output_path).name},
         )
+        from gui_wx.output_diagnostics_adapter import (
+            build_model_profile_session_diagnostics_summary,
+        )
+
+        report_snapshot = replace(
+            snapshot,
+            model_profile_session_summary=build_model_profile_session_diagnostics_summary(
+                state
+            ),
+        )
         try:
             write_diagnostic_report(
-                snapshot,
+                report_snapshot,
                 output_path,
                 generated_at=generated_at,
             )

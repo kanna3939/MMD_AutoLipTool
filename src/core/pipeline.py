@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import math
 import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from src.core.audio_processing import RmsSeriesData, WavAnalysisResult, analyze_wav_file, load_rms_series
+from src.core.extended_model_profiles import validate_logical_vowel_upper_limits
 from src.core.text_processing import (
     VowelToken,
     text_to_vowel_tokens,
@@ -902,12 +904,18 @@ def build_vowel_timing_plan(
     whisper_timing_result: WhisperTimingResult | None = None,
     debug_trace: Any = None,
     collect_transition_acoustics: bool = False,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> VowelTimingPlan:
     if phase_callback: phase_callback("音声入力確認中")
     if type(collect_transition_acoustics) is not bool:
         raise ValueError("collect_transition_acoustics must be a boolean")
     if upper_limit < 0.0:
         raise ValueError("upper_limit must be >= 0.0.")
+    normalized_logical_limits = (
+        None
+        if logical_vowel_upper_limits is None
+        else validate_logical_vowel_upper_limits(logical_vowel_upper_limits)
+    )
 
     tokens = text_to_vowel_tokens(text_content)
     _debug_record(
@@ -1013,6 +1021,7 @@ def build_vowel_timing_plan(
         upper_limit=upper_limit,
         debug_trace=debug_trace,
         collect_transition_acoustics=collect_transition_acoustics,
+        logical_vowel_upper_limits=normalized_logical_limits,
     )
     _, alignment_strategy, lexical_anchor_matches = (
         _allocate_vowels_to_anchors_with_source_text(
@@ -1934,6 +1943,21 @@ def _refine_timeline_intervals_with_rms(
     ).timeline
 
 
+def _cap_peak_for_logical_vowel_limit(
+    peak_value: float,
+    vowel: str,
+    logical_vowel_upper_limits: Mapping[str, float] | None,
+) -> float:
+    if logical_vowel_upper_limits is None:
+        return peak_value
+    vowel_limit = logical_vowel_upper_limits.get(vowel)
+    if vowel_limit is None:
+        return peak_value
+    if vowel_limit <= 0.0:
+        return 0.0
+    return max(0.0, min(peak_value, vowel_limit))
+
+
 def _refine_timeline_intervals_with_observations(
     *,
     timeline: Sequence[VowelTimelinePoint],
@@ -1943,7 +1967,13 @@ def _refine_timeline_intervals_with_observations(
     upper_limit: float,
     debug_trace: Any = None,
     collect_transition_acoustics: bool = False,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> _ObservedTimelineBuildResult:
+    normalized_logical_limits = (
+        None
+        if logical_vowel_upper_limits is None
+        else validate_logical_vowel_upper_limits(logical_vowel_upper_limits)
+    )
     if not timeline:
         snapshot = None
         if collect_transition_acoustics:
@@ -2014,6 +2044,7 @@ def _refine_timeline_intervals_with_observations(
             upper_limit=clamped_upper_limit,
             fallback_reason="rms_unavailable",
             debug_trace=debug_trace,
+            logical_vowel_upper_limits=normalized_logical_limits,
         )
         _debug_record(
             debug_trace,
@@ -2049,6 +2080,7 @@ def _refine_timeline_intervals_with_observations(
             speech_end_sec=speech_end_sec,
             upper_limit=clamped_upper_limit,
             fallback_reason="rms_unavailable",
+            logical_vowel_upper_limits=normalized_logical_limits,
         )
         _debug_record(
             debug_trace,
@@ -2146,6 +2178,7 @@ def _refine_timeline_intervals_with_observations(
         upper_limit=clamped_upper_limit,
         silence_intervals=silence_intervals,
         debug_trace=debug_trace,
+        logical_vowel_upper_limits=normalized_logical_limits,
     )
     _debug_record(
         debug_trace,
@@ -2161,6 +2194,7 @@ def _refine_timeline_intervals_with_observations(
         speech_end_sec=speech_end_sec,
         upper_limit=clamped_upper_limit,
         silence_intervals=silence_intervals,
+        logical_vowel_upper_limits=normalized_logical_limits,
     )
     _debug_record(debug_trace, "record_observations", observations)
     return _ObservedTimelineBuildResult(
@@ -2283,6 +2317,7 @@ def _apply_peak_values_to_timeline(
     fallback_reason: str | None = None,
     silence_intervals: Sequence[dict] | None = None,
     debug_trace: Any = None,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> list[VowelTimelinePoint]:
     evaluations = _build_peak_value_evaluations(
         timeline=timeline,
@@ -2292,6 +2327,7 @@ def _apply_peak_values_to_timeline(
         upper_limit=upper_limit,
         fallback_reason=fallback_reason,
         silence_intervals=silence_intervals,
+        logical_vowel_upper_limits=logical_vowel_upper_limits,
     )
     updated: list[VowelTimelinePoint] = []
     assignment_records: list[dict[str, Any]] = []
@@ -2370,7 +2406,13 @@ def _build_peak_value_evaluations(
     fallback_reason: str | None = None,
     silence_intervals: Sequence[dict] | None = None,
     source_timeline: Sequence[VowelTimelinePoint] | None = None,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> list[PeakValueEvaluation]:
+    normalized_logical_limits = (
+        None
+        if logical_vowel_upper_limits is None
+        else validate_logical_vowel_upper_limits(logical_vowel_upper_limits)
+    )
     if not timeline:
         return []
     if source_timeline is not None and len(source_timeline) != len(timeline):
@@ -2386,11 +2428,15 @@ def _build_peak_value_evaluations(
                 peak_window_start_sec=interval_start_sec,
                 peak_window_end_sec=interval_end_sec,
                 local_peak=None,
-                peak_value=fallback_peak_value,
+                peak_value=_cap_peak_for_logical_vowel_limit(
+                    fallback_peak_value,
+                    point.vowel,
+                    normalized_logical_limits,
+                ),
                 reason="rms_unavailable",
             )
-            for interval_start_sec, interval_end_sec in (
-                _event_interval(point) for point in timeline
+            for point, (interval_start_sec, interval_end_sec) in (
+                (point, _event_interval(point)) for point in timeline
             )
         ]
 
@@ -2479,6 +2525,11 @@ def _build_peak_value_evaluations(
             peak_value = max(
                 0.0,
                 min(clamped_upper_limit, round(clamped_upper_limit * normalized_peak, 4)),
+            )
+            peak_value = _cap_peak_for_logical_vowel_limit(
+                peak_value,
+                point.vowel,
+                normalized_logical_limits,
             )
         else:
             peak_value = 0.0
@@ -2615,6 +2666,7 @@ def _build_peak_value_observations(
     fallback_reason: str | None = None,
     initial_timeline: Sequence[VowelTimelinePoint] | None = None,
     silence_intervals: Sequence[dict] | None = None,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> list[PeakValueObservation]:
     if not timeline:
         return []
@@ -2630,6 +2682,7 @@ def _build_peak_value_observations(
         fallback_reason=fallback_reason,
         silence_intervals=silence_intervals,
         source_timeline=initial_timeline,
+        logical_vowel_upper_limits=logical_vowel_upper_limits,
     )
     global_peak = _observation_global_peak(
         rms_series=rms_series,
@@ -2829,6 +2882,8 @@ def _annotate_micro_gap_bridge_candidates(
 def reproject_peak_values_for_upper_limit(
     timing_plan: VowelTimingPlan,
     upper_limit: float,
+    *,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> VowelTimingPlan:
     """Re-evaluate stored peak evidence without rerunning text or audio analysis."""
     if not isinstance(timing_plan, VowelTimingPlan):
@@ -2838,6 +2893,11 @@ def reproject_peak_values_for_upper_limit(
     normalized_limit = float(upper_limit)
     if not math.isfinite(normalized_limit) or not 0.0 <= normalized_limit <= 10.0:
         raise ValueError("upper_limit must be a finite number between 0 and 10")
+    normalized_logical_limits = (
+        None
+        if logical_vowel_upper_limits is None
+        else validate_logical_vowel_upper_limits(logical_vowel_upper_limits)
+    )
     observations = timing_plan.observations
     if observations is None or len(observations) != len(timing_plan.timeline):
         raise ValueError("upper-independent peak observations are unavailable")
@@ -2887,17 +2947,38 @@ def reproject_peak_values_for_upper_limit(
                             round(normalized_limit * normalized_peak, 4),
                         ),
                     )
+        peak_value = _cap_peak_for_logical_vowel_limit(
+            peak_value,
+            point.vowel,
+            normalized_logical_limits,
+        )
         updated_evaluation = replace(
             evaluation,
             peak_value=peak_value,
             reason=reason,
         )
-        updated_observation = replace(
-            observation,
-            peak_value=peak_value,
-            reason=reason,
-            evaluation=updated_evaluation,
-        )
+        if normalized_logical_limits is not None:
+            boundary_only, boundary_frame, boundary_point_kind = _observation_boundary_fields(
+                updated_evaluation.interval_start_sec,
+                updated_evaluation.interval_end_sec,
+                peak_value,
+            )
+            updated_observation = replace(
+                observation,
+                peak_value=peak_value,
+                reason=reason,
+                evaluation=updated_evaluation,
+                boundary_only=boundary_only,
+                boundary_frame=boundary_frame,
+                boundary_point_kind=boundary_point_kind,
+            )
+        else:
+            updated_observation = replace(
+                observation,
+                peak_value=peak_value,
+                reason=reason,
+                evaluation=updated_evaluation,
+            )
         projected_observations.append(updated_observation)
         projected_timeline.append(
             replace(point, value=peak_value, peak_value=peak_value)

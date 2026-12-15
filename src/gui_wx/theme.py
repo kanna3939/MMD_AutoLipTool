@@ -77,6 +77,22 @@ class ThemeManager:
         return resolved
 
     @classmethod
+    def apply_current_theme(cls, top_window: wx.Window | None) -> str:
+        """Apply the already-resolved palette to a window tree without mutating global theme state."""
+        if top_window:
+            cls._apply_to_window_tree(top_window, cls._current_palette)
+            top_window.Refresh()
+            top_window.Update()
+        return cls._resolved_theme
+
+    @classmethod
+    def _resolve_container_bg(cls, window: wx.Window, palette: ThemePalette) -> wx.Colour:
+        parent = window.GetParent()
+        if isinstance(parent, wx.Panel):
+            return palette.panel_bg
+        return palette.window_bg
+
+    @classmethod
     def get_palette(cls) -> ThemePalette:
         return cls._current_palette
 
@@ -129,17 +145,29 @@ class ThemeManager:
             
         if isinstance(window, wx.StaticText):
             window.SetForegroundColour(palette.text_fg)
+
+        if isinstance(window, (wx.StaticBox, wx.CheckBox)):
+            window.SetBackgroundColour(cls._resolve_container_bg(window, palette))
+            window.SetForegroundColour(palette.text_fg)
             
         if isinstance(
             window,
-            (wx.TextCtrl, wx.SpinCtrl, wx.SpinCtrlDouble, wx.Button, ThemeButton),
+            (
+                wx.TextCtrl,
+                wx.SpinCtrl,
+                wx.SpinCtrlDouble,
+                wx.ListBox,
+                wx.ListCtrl,
+                wx.Button,
+                ThemeButton,
+            ),
         ):
             window.SetBackgroundColour(palette.panel_bg)
             window.SetForegroundColour(palette.text_fg)
 
         if isinstance(
             window,
-            (wx.TextCtrl, wx.SpinCtrl, wx.SpinCtrlDouble),
+            (wx.TextCtrl, wx.SpinCtrl, wx.SpinCtrlDouble, wx.ListBox, wx.ListCtrl),
         ):
             cls._apply_native_control_border(
                 window,
@@ -278,3 +306,96 @@ class ThemeButton(GenBitmapTextButton):
     def _on_pointer_change(self, event):
         self.Refresh()
         event.Skip()
+
+
+class ThemedCheckListCtrl(wx.ListCtrl):
+    """Checkbox list control that respects Dark/Light item text and background colors on wxMSW."""
+
+    def __init__(
+        self,
+        parent,
+        id=wx.ID_ANY,
+        choices=(),
+        pos=wx.DefaultPosition,
+        size=wx.DefaultSize,
+        style=0,
+        name="themedCheckListCtrl",
+    ):
+        super().__init__(
+            parent,
+            id,
+            pos=pos,
+            size=size,
+            style=wx.LC_REPORT | wx.LC_NO_HEADER | wx.LC_SINGLE_SEL | style,
+            name=name,
+        )
+        self.EnableCheckBoxes(True)
+        self.InsertColumn(0, "")
+        self._items: list[str] = []
+        self.Bind(wx.EVT_SIZE, self._on_size)
+        self.Bind(wx.EVT_LIST_ITEM_CHECKED, self._on_item_check_changed)
+        self.Bind(wx.EVT_LIST_ITEM_UNCHECKED, self._on_item_check_changed)
+        if choices:
+            self.SetItems(choices)
+
+    def _sync_column_width(self) -> None:
+        width = max(40, self.GetClientSize().width - 4)
+        self.SetColumnWidth(0, width)
+
+    def _on_size(self, event) -> None:
+        self._sync_column_width()
+        event.Skip()
+
+    def _on_item_check_changed(self, event) -> None:
+        cmd_event = wx.CommandEvent(wx.wxEVT_CHECKLISTBOX, self.GetId())
+        cmd_event.SetEventObject(self)
+        cmd_event.SetInt(event.GetIndex())
+        self.GetEventHandler().ProcessEvent(cmd_event)
+        event.Skip()
+
+    def SetForegroundColour(self, colour) -> bool:
+        result = super().SetForegroundColour(colour)
+        for idx in range(self.GetItemCount()):
+            self.SetItemTextColour(idx, colour)
+        return result
+
+    def SetBackgroundColour(self, colour) -> bool:
+        result = super().SetBackgroundColour(colour)
+        for idx in range(self.GetItemCount()):
+            self.SetItemBackgroundColour(idx, colour)
+        return result
+
+    def SetItems(self, items) -> None:
+        self._items = [str(item) for item in items]
+        self.DeleteAllItems()
+        palette = ThemeManager.get_palette()
+        for idx, text in enumerate(self._items):
+            inserted = self.InsertItem(idx, text)
+            self.SetItemTextColour(inserted, palette.text_fg)
+            self.SetItemBackgroundColour(inserted, palette.panel_bg)
+        self._sync_column_width()
+        self.Refresh()
+
+    def Clear(self) -> None:
+        self._items = []
+        self.DeleteAllItems()
+
+    def GetCount(self) -> int:
+        return self.GetItemCount()
+
+    def GetStrings(self) -> list[str]:
+        return list(self._items)
+
+    def Check(self, index: int, check: bool = True) -> None:
+        if 0 <= index < self.GetItemCount():
+            self.CheckItem(index, bool(check))
+
+    def IsChecked(self, index: int) -> bool:
+        if 0 <= index < self.GetItemCount():
+            return bool(self.IsItemChecked(index))
+        return False
+
+    def GetCheckedItems(self) -> tuple[int, ...]:
+        return tuple(
+            idx for idx in range(self.GetItemCount()) if self.IsItemChecked(idx)
+        )

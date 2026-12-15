@@ -41,6 +41,7 @@ class TransitionSourcePreparation:
     policy: TransitionPolicySnapshot
     unresolved_plan: EffectiveShapePlan
     zero_conflicts: tuple[tuple[str, int], ...]
+    logical_vowel_upper_limits: tuple[tuple[str, float], ...] | None = None
 
     @property
     def source_digest(self) -> str:
@@ -60,7 +61,15 @@ def _conflicts(plan: EffectiveShapePlan) -> tuple[tuple[str, int], ...]:
                         if any(a != b for a in owners for b in positive.get(key, ()))))
 
 
-def prepare_transition_source(base_input, adjustment_snapshot, policy, *, source_identity, acoustic_snapshot):
+def prepare_transition_source(
+    base_input,
+    adjustment_snapshot,
+    policy,
+    *,
+    source_identity,
+    acoustic_snapshot,
+    logical_vowel_upper_limits=None,
+):
     if not isinstance(policy, TransitionPolicySnapshot) or policy.policy_id != TRANSITION_POLICY_V2:
         raise ValueError("source preparation requires the explicit B4B policy")
     if not isinstance(base_input, BaseTimingPlanInput):
@@ -72,9 +81,22 @@ def prepare_transition_source(base_input, adjustment_snapshot, policy, *, source
         raise ValueError("complete profile/mapping source identity is required")
     if not isinstance(acoustic_snapshot, TransitionAcousticSnapshot) or acoustic_snapshot.state not in {"observed", "unobserved"}:
         raise ValueError("acoustic snapshot is invalid")
-    plan = _build_effective_shape_plan(base_input, adjustment_snapshot, _defer_zero_conflicts=True)
+    normalized_limits = (
+        None
+        if logical_vowel_upper_limits is None
+        else tuple(
+            sorted((str(k), float(v)) for k, v in dict(logical_vowel_upper_limits).items())
+        )
+    )
+    limits_dict = None if normalized_limits is None else dict(normalized_limits)
+    plan = _build_effective_shape_plan(
+        base_input,
+        adjustment_snapshot,
+        _defer_zero_conflicts=True,
+        logical_vowel_upper_limits=limits_dict,
+    )
     return TransitionSourcePreparation(base_input, plan.canonical_adjustment_snapshot,
-        source_identity, acoustic_snapshot, policy, plan, _conflicts(plan))
+        source_identity, acoustic_snapshot, policy, plan, _conflicts(plan), normalized_limits)
 
 
 def verify_preparation(preparation: TransitionSourcePreparation) -> None:
@@ -82,7 +104,8 @@ def verify_preparation(preparation: TransitionSourcePreparation) -> None:
         raise ValueError("typed source preparation is required")
     expected = prepare_transition_source(preparation.base_input, preparation.adjustment_snapshot,
         preparation.policy, source_identity=preparation.source_identity,
-        acoustic_snapshot=preparation.acoustic_snapshot)
+        acoustic_snapshot=preparation.acoustic_snapshot,
+        logical_vowel_upper_limits=preparation.logical_vowel_upper_limits)
     if expected != preparation:
         raise ValueError("source preparation does not match the original input")
 

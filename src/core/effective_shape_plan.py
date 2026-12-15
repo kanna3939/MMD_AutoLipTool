@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -14,12 +15,16 @@ from src.core.event_adjustment import (
     AdjustmentLayerSnapshot,
     BasePlanIdentity,
     EventAdjustment,
+    LogicalVowelLimitViolation,
     canonicalize_adjustment_snapshot,
     empty_adjustment_snapshot,
+    find_adjustment_logical_limit_violations,
     LONG_VOWEL_MODE_DECAY,
     LONG_VOWEL_MODE_HOLD,
     validate_long_vowel_mode,
+    validate_manual_peak_against_logical_limit,
 )
+from src.core.extended_model_profiles import validate_logical_vowel_upper_limits
 from src.core.effective_shape_diagnostics import (
     ResolverDiagnosticsCollector,
     ensure_safe_failure_metadata,
@@ -1257,6 +1262,8 @@ def _apply_event_adjustments(
     base_input: BaseTimingPlanInput,
     events: tuple[BaseShapeEvent, ...],
     snapshot: AdjustmentLayerSnapshot,
+    *,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> tuple[EffectiveShapeEvent, ...]:
     by_index = {item.base_event_index: item for item in snapshot.adjustments}
     effective: list[EffectiveShapeEvent] = []
@@ -1265,11 +1272,17 @@ def _apply_event_adjustments(
         start_frame = event.start_frame
         end_frame = event.end_frame
         peak_value = event.peak_value
+        manual_peak_applied = False
         if adjustment is not None:
             start_frame += adjustment.start_offset_frames
             end_frame += adjustment.end_offset_frames
             if adjustment.peak_value is not None:
                 peak_value = adjustment.peak_value
+                manual_peak_applied = True
+        if not manual_peak_applied and logical_vowel_upper_limits is not None:
+            vowel_limit = logical_vowel_upper_limits.get(event.vowel)
+            if vowel_limit is not None:
+                peak_value = 0.0 if vowel_limit <= 0.0 else min(peak_value, vowel_limit)
         if not 0 <= start_frame <= event.peak_frame <= end_frame <= base_input.source_duration_frames:
             raise AdjustmentContractError(
                 f"adjustment for event {event.base_event_index} creates invalid frame ordering"
@@ -1294,6 +1307,8 @@ def _apply_event_adjustments(
 def _resolve_close_peak_values(
     base_input: BaseTimingPlanInput,
     events: tuple[EffectiveShapeEvent, ...],
+    *,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> tuple[EffectiveShapeEvent, ...]:
     observations = base_input.observations
     resolved: list[EffectiveShapeEvent] = []
@@ -1312,11 +1327,17 @@ def _resolve_close_peak_values(
                 if observations is None
                 else observations[event.base_event_index]
             )
+            vowel_limit = (
+                None
+                if logical_vowel_upper_limits is None
+                else logical_vowel_upper_limits.get(event.vowel)
+            )
             resolution = resolve_close_peak_value(
                 observation,
                 peak_end_frame=peak_end_frame,
                 opening_peak=event.peak_value,
                 frame_rate=VMD_FPS,
+                upper_limit=vowel_limit,
             )
             closing_peak_value = resolution.value
             closing_peak_used_observation = resolution.used_observation
@@ -3384,15 +3405,123 @@ def _build_shapes_with_long_runs(
     return shapes, tuple(resolved_runs)
 
 
+def _raise_for_logical_limit_violations(
+    violations: tuple[LogicalVowelLimitViolation, ...],
+) -> None:
+    if not violations:
+        return
+    first = violations[0]
+    raise AdjustmentContractError(
+        f"manual peak_value {first.peak_value} exceeds logical upper limit {first.effective_upper_limit} for vowel {first.vowel!r}",
+        safe_code="manual_peak_exceeds_logical_limit",
+        safe_field_code="peak_value",
+        event_index=first.base_event_index,
+        safe_phase="logical_vowel_limits",
+        safe_details={
+            "vowel": first.vowel,
+            "peak_value": first.peak_value,
+            "effective_upper_limit": first.effective_upper_limit,
+            "violations": [
+                {
+                    "base_event_index": item.base_event_index,
+                    "vowel": item.vowel,
+                    "peak_value": item.peak_value,
+                    "effective_upper_limit": item.effective_upper_limit,
+                }
+                for item in violations
+            ],
+        },
+    )
+
+
+def validate_logical_curves_within_limits(
+    curves: Mapping[str, Sequence[Any]] | Sequence[EffectiveShape],
+    logical_vowel_upper_limits: Mapping[str, float] | None,
+) -> None:
+    if logical_vowel_upper_limits is None:
+        return
+    normalized_limits = validate_logical_vowel_upper_limits(logical_vowel_upper_limits)
+    if isinstance(curves, Mapping):
+        for vowel, points in curves.items():
+            limit = normalized_limits.get(vowel)
+            if limit is None:
+                continue
+            for point in points:
+                if hasattr(point, "value"):
+                    value = point.value
+                    frame_no = getattr(point, "frame_no", None)
+                elif isinstance(point, tuple) and len(point) >= 2:
+                    frame_no = point[0]
+                    value = point[1]
+                else:
+                    raise AdjustmentContractError(
+                        "unsupported logical curve control point",
+                        safe_code="logical_curve_point_invalid",
+                        safe_field_code="value",
+                        safe_phase="logical_limit_postcheck",
+                    )
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(float(value))
+                    or not (0.0 <= float(value) <= limit)
+                ):
+                    raise AdjustmentContractError(
+                        f"logical curve value {value} for vowel {vowel!r} exceeds limit {limit}",
+                        safe_code="logical_curve_exceeds_logical_limit",
+                        safe_field_code="value",
+                        safe_phase="logical_limit_postcheck",
+                        safe_details={
+                            "vowel": vowel,
+                            "frame_no": frame_no,
+                            "value": value,
+                            "effective_upper_limit": limit,
+                        },
+                    )
+        return
+
+    for shape in curves:
+        limit = normalized_limits.get(shape.vowel)
+        if limit is None:
+            continue
+        for point in shape.control_points:
+            value = point.value
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+                or not (0.0 <= float(value) <= limit)
+            ):
+                raise AdjustmentContractError(
+                    f"logical control point value {value} for vowel {shape.vowel!r} exceeds limit {limit}",
+                    safe_code="logical_curve_exceeds_logical_limit",
+                    safe_field_code="value",
+                    event_index=point.source_event_index,
+                    safe_phase="logical_limit_postcheck",
+                    safe_details={
+                        "vowel": shape.vowel,
+                        "frame_no": point.frame_no,
+                        "value": value,
+                        "effective_upper_limit": limit,
+                    },
+                )
+
+
 def resolve_effective_shape_plan(
     base_input: BaseTimingPlanInput,
     adjustment_snapshot: AdjustmentLayerSnapshot | Sequence[EventAdjustment] | None = None,
     *,
     diagnostics: ResolverDiagnosticsCollector | None = None,
     resolver_diagnostics: ResolverDiagnosticsCollector | None = None,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> EffectiveShapePlan:
-    return _build_effective_shape_plan(base_input, adjustment_snapshot,
-        diagnostics=diagnostics, resolver_diagnostics=resolver_diagnostics)
+    return _build_effective_shape_plan(
+        base_input,
+        adjustment_snapshot,
+        diagnostics=diagnostics,
+        resolver_diagnostics=resolver_diagnostics,
+        logical_vowel_upper_limits=logical_vowel_upper_limits,
+    )
 
 
 def _build_effective_shape_plan(
@@ -3402,7 +3531,13 @@ def _build_effective_shape_plan(
     diagnostics: ResolverDiagnosticsCollector | None = None,
     resolver_diagnostics: ResolverDiagnosticsCollector | None = None,
     _defer_zero_conflicts: bool = False,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> EffectiveShapePlan:
+    normalized_logical_limits = (
+        None
+        if logical_vowel_upper_limits is None
+        else validate_logical_vowel_upper_limits(logical_vowel_upper_limits)
+    )
     if diagnostics is None:
         diagnostics = resolver_diagnostics
     if diagnostics is not None:
@@ -3463,6 +3598,13 @@ def _build_effective_shape_plan(
         fallback_code="identity_contract_invalid",
         field_code="base_plan_identity",
     )
+    if normalized_logical_limits is not None:
+        raw_violations = find_adjustment_logical_limit_violations(
+            adjustment_snapshot,
+            tuple(event.vowel for event in events),
+            normalized_logical_limits,
+        )
+        _raise_for_logical_limit_violations(raw_violations)
     snapshot = _diagnostic_resolver_call(
         diagnostics,
         "snapshot_canonicalize",
@@ -3480,7 +3622,12 @@ def _build_effective_shape_plan(
     raw_adjusted_events = _diagnostic_resolver_call(
         diagnostics,
         "adjustment_apply",
-        lambda: _apply_event_adjustments(base_input, events, snapshot),
+        lambda: _apply_event_adjustments(
+            base_input,
+            events,
+            snapshot,
+            logical_vowel_upper_limits=normalized_logical_limits,
+        ),
         fallback_code="adjusted_frame_order_invalid",
         field_code="frame_order",
     )
@@ -3508,6 +3655,7 @@ def _build_effective_shape_plan(
         lambda: _resolve_close_peak_values(
             base_input,
             _apply_cross_vowel_handoffs(raw_adjusted_events, handoffs),
+            logical_vowel_upper_limits=normalized_logical_limits,
         ),
         fallback_code="unknown_contract_failure",
         field_code="observation",
@@ -3595,6 +3743,7 @@ def _build_effective_shape_plan(
             base_input,
             events,
             comparison_snapshot,
+            logical_vowel_upper_limits=normalized_logical_limits,
         ),
         pass_kind="manual_comparison",
         fallback_code="adjusted_frame_order_invalid",
@@ -3628,6 +3777,7 @@ def _build_effective_shape_plan(
                 comparison_raw_events,
                 comparison_handoffs,
             ),
+            logical_vowel_upper_limits=normalized_logical_limits,
         ),
         pass_kind="manual_comparison",
         fallback_code="unknown_contract_failure",
@@ -3696,6 +3846,8 @@ def _build_effective_shape_plan(
             key=lambda item: (item[1], item[0]),
         )
     )
+    if normalized_logical_limits is not None:
+        validate_logical_curves_within_limits(shapes, normalized_logical_limits)
     plan = EffectiveShapePlan(
         base_plan_identity=identity,
         canonical_adjustment_snapshot=snapshot,
@@ -3728,7 +3880,13 @@ def apply_adjustment_update(
     requested_change: EventAdjustment,
     *,
     defer_automatic_zero_conflicts: bool = False,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> AdjustmentUpdateResult:
+    normalized_logical_limits = (
+        None
+        if logical_vowel_upper_limits is None
+        else validate_logical_vowel_upper_limits(logical_vowel_upper_limits)
+    )
     if current_snapshot.base_plan_identity != build_base_plan_identity(base_input):
         raise AdjustmentContractError("adjustment snapshot base identity mismatch")
     requested = {
@@ -3736,6 +3894,20 @@ def apply_adjustment_update(
     }
     requested[requested_change.base_event_index] = requested_change
     events = _base_events(base_input)
+    if normalized_logical_limits is not None:
+        if 0 <= requested_change.base_event_index < len(events):
+            validate_manual_peak_against_logical_limit(
+                events[requested_change.base_event_index].vowel,
+                requested_change.peak_value,
+                normalized_logical_limits,
+                base_event_index=requested_change.base_event_index,
+            )
+        merged_violations = find_adjustment_logical_limit_violations(
+            tuple(requested.values()),
+            tuple(event.vowel for event in events),
+            normalized_logical_limits,
+        )
+        _raise_for_logical_limit_violations(merged_violations)
     canonical = canonicalize_adjustment_snapshot(
         current_snapshot.base_plan_identity,
         requested.values(),
@@ -3745,7 +3917,12 @@ def apply_adjustment_update(
     )
     _validate_long_adjustment_ownership(events, canonical)
 
-    trial = _apply_event_adjustments(base_input, events, canonical)
+    trial = _apply_event_adjustments(
+        base_input,
+        events,
+        canonical,
+        logical_vowel_upper_limits=normalized_logical_limits,
+    )
     long_runs = _long_vowel_runs(events, base_input.shape_parameters)
     long_indices = {
         index
@@ -3799,8 +3976,12 @@ def apply_adjustment_update(
             base_plan_identity=canonical.base_plan_identity,
             adjustments=tuple(adjustments_without_slopes),
         )
-        probe_plan = _build_effective_shape_plan(base_input, without_slopes,
-            _defer_zero_conflicts=defer_automatic_zero_conflicts)
+        probe_plan = _build_effective_shape_plan(
+            base_input,
+            without_slopes,
+            _defer_zero_conflicts=defer_automatic_zero_conflicts,
+            logical_vowel_upper_limits=normalized_logical_limits,
+        )
         midpoint_by_tail = {
             shape.resolved_tail.tail_base_event_index: (
                 shape.resolved_tail.has_slope_midpoint,
@@ -3826,8 +4007,12 @@ def apply_adjustment_update(
             adjustments=tuple(final_adjustments),
         )
 
-    plan = _build_effective_shape_plan(base_input, canonical,
-        _defer_zero_conflicts=defer_automatic_zero_conflicts)
+    plan = _build_effective_shape_plan(
+        base_input,
+        canonical,
+        _defer_zero_conflicts=defer_automatic_zero_conflicts,
+        logical_vowel_upper_limits=normalized_logical_limits,
+    )
     return AdjustmentUpdateResult(
         canonical_snapshot=canonical,
         removed_tail_override_event_indices=tuple(sorted(removed_tail)),

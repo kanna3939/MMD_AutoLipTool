@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -1271,18 +1272,50 @@ def _build_peak_morph_frames(
     return expanded
 
 
+def _validate_logical_vowel_upper_limits(
+    logical_vowel_upper_limits: Mapping[str, float],
+) -> Mapping[str, float]:
+    from src.core.extended_model_profiles import validate_logical_vowel_upper_limits
+
+    return validate_logical_vowel_upper_limits(logical_vowel_upper_limits)
+
+
+def _logical_vowel_limit(
+    vowel: str,
+    logical_vowel_upper_limits: Mapping[str, float] | None,
+) -> float | None:
+    if logical_vowel_upper_limits is None:
+        return None
+    return logical_vowel_upper_limits.get(vowel)
+
+
+def _cap_value_for_logical_vowel_limit(
+    value: float,
+    vowel: str,
+    logical_vowel_upper_limits: Mapping[str, float] | None,
+) -> float:
+    vowel_limit = _logical_vowel_limit(vowel, logical_vowel_upper_limits)
+    if vowel_limit is None:
+        return value
+    if vowel_limit <= 0.0:
+        return 0.0
+    return max(0.0, min(value, vowel_limit))
+
+
 def _build_interval_morph_frames(
     points: list[VowelTimelinePoint],
     *,
     observations: Sequence[ObservationLike] | None = None,
     closing_hold_frames: int = 0,
     closing_softness_frames: int = 0,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> list[MorphFrame]:
     expanded, _ = _build_interval_morph_frames_with_metadata(
         points,
         observations=observations,
         closing_hold_frames=closing_hold_frames,
         closing_softness_frames=closing_softness_frames,
+        logical_vowel_upper_limits=logical_vowel_upper_limits,
     )
     return expanded
 
@@ -1293,12 +1326,14 @@ def _build_interval_morph_frames_with_metadata(
     observations: Sequence[ObservationLike] | None = None,
     closing_hold_frames: int = 0,
     closing_softness_frames: int = 0,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> tuple[list[MorphFrame], list[AsymmetricTrapezoidSpec]]:
     expanded, normalization_metadata = _build_interval_morph_frames_with_normalization_metadata(
         points,
         observations=observations,
         closing_hold_frames=closing_hold_frames,
         closing_softness_frames=closing_softness_frames,
+        logical_vowel_upper_limits=logical_vowel_upper_limits,
     )
     return expanded, list(normalization_metadata.protected_ms11_2_specs)
 
@@ -1309,7 +1344,13 @@ def _build_interval_morph_frames_with_normalization_metadata(
     observations: Sequence[ObservationLike] | None = None,
     closing_hold_frames: int = 0,
     closing_softness_frames: int = 0,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> tuple[list[MorphFrame], FinalNormalizationMetadata]:
+    normalized_logical_limits = (
+        None
+        if logical_vowel_upper_limits is None
+        else _validate_logical_vowel_upper_limits(logical_vowel_upper_limits)
+    )
     normalized_closing_hold_frames = _normalize_closing_hold_frames(
         closing_hold_frames
     )
@@ -1323,6 +1364,7 @@ def _build_interval_morph_frames_with_normalization_metadata(
     grouped_points, grouped_source_indices = _build_points_for_grouping_with_observations(
         points,
         observations=observations,
+        logical_vowel_upper_limits=normalized_logical_limits,
     )
     grouped_events = _group_nearby_same_vowel_events_with_source_indices(
         grouped_points,
@@ -1368,6 +1410,7 @@ def _build_interval_morph_frames_with_normalization_metadata(
             closing_hold_frames=normalized_closing_hold_frames,
             closing_softness_frames=normalized_closing_softness_frames,
             next_group_start_frame=next_shape_start_frame,
+            logical_vowel_upper_limits=normalized_logical_limits,
         )
         expanded_with_flags.extend(fallback_frames_with_flags)
         protected_ms11_2_specs.extend(fallback_protected_specs)
@@ -1423,6 +1466,7 @@ def _build_points_for_grouping_with_observations(
     points: Sequence[VowelTimelinePoint],
     *,
     observations: Sequence[ObservationLike] | None = None,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> tuple[list[VowelTimelinePoint], tuple[int, ...]]:
     # pipeline が observation 側で確定した candidate family を、
     # writer の grouping 入力へ翻訳する最初の handoff 点。
@@ -1432,11 +1476,24 @@ def _build_points_for_grouping_with_observations(
         points,
         observations=observations,
     )
+    if logical_vowel_upper_limits is not None:
+        adjusted_points = [
+            _with_resolved_peak_value(
+                point,
+                _cap_value_for_logical_vowel_limit(
+                    _point_peak_value(point),
+                    point.vowel,
+                    logical_vowel_upper_limits,
+                ),
+            )
+            for point in adjusted_points
+        ]
     if not observations:
         return adjusted_points, tuple(range(len(adjusted_points)))
     return _build_same_vowel_span_adjusted_points(
         adjusted_points,
         observations=observations,
+        logical_vowel_upper_limits=logical_vowel_upper_limits,
     )
 
 
@@ -1502,6 +1559,7 @@ def _build_same_vowel_span_adjusted_points(
     points: Sequence[VowelTimelinePoint],
     *,
     observations: Sequence[ObservationLike],
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> tuple[list[VowelTimelinePoint], tuple[int, ...]]:
     same_vowel_spans = _collect_same_vowel_burst_spans(points, observations)
     if not same_vowel_spans:
@@ -1526,6 +1584,7 @@ def _build_same_vowel_span_adjusted_points(
             synthetic_points = _build_same_vowel_span_synthetic_points(
                 points=points,
                 span=span,
+                logical_vowel_upper_limits=logical_vowel_upper_limits,
             )
             for synthetic_point in synthetic_points:
                 grouped_points.append(synthetic_point)
@@ -1587,6 +1646,7 @@ def _build_same_vowel_span_synthetic_points(
     *,
     points: Sequence[VowelTimelinePoint],
     span: dict[str, int],
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> list[VowelTimelinePoint]:
     span_points = tuple(
         points[index]
@@ -1598,6 +1658,9 @@ def _build_same_vowel_span_synthetic_points(
 
     previous_point = points[span["previous_non_zero_event_index"]]
     next_point = points[span["next_non_zero_event_index"]]
+    vowel_limit = _logical_vowel_limit(previous_point.vowel, logical_vowel_upper_limits)
+    if vowel_limit is not None and vowel_limit <= 0.0:
+        return []
     span_start_point = span_points[0]
     span_end_point = span_points[-1]
 
@@ -1631,14 +1694,26 @@ def _build_same_vowel_span_synthetic_points(
         bridge_time_sec = (span_start_sec + span_end_sec) * 0.5
         bridge_peak_value = continuity_peak_value * SAME_VOWEL_ZERO_SPAN_BRIDGE_RATIO
 
-    bridge_peak_value = max(
+    floor_value = _cap_value_for_logical_vowel_limit(
         SAME_VOWEL_BURST_FLOOR_MORPH_VALUE,
+        previous_point.vowel,
+        logical_vowel_upper_limits,
+    )
+    bridge_peak_value = max(
+        floor_value,
         bridge_peak_value,
     )
     bridge_peak_value = min(
         bridge_peak_value,
         continuity_peak_value,
     )
+    bridge_peak_value = _cap_value_for_logical_vowel_limit(
+        bridge_peak_value,
+        previous_point.vowel,
+        logical_vowel_upper_limits,
+    )
+    if logical_vowel_upper_limits is not None and bridge_peak_value <= 0.0:
+        return []
     bridge_start_sec = bridge_time_sec - (2.0 / VMD_FPS)
     bridge_end_sec = bridge_time_sec + (2.0 / VMD_FPS)
 
@@ -1889,6 +1964,7 @@ def _build_existing_group_morph_frames_with_metadata(
     closing_hold_frames: int = 0,
     closing_softness_frames: int = 0,
     next_group_start_frame: int | None = None,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> tuple[
     list[_MorphFrameWithFlags],
     list[AsymmetricTrapezoidSpec],
@@ -1923,6 +1999,7 @@ def _build_existing_group_morph_frames_with_metadata(
             closing_hold_frames=closing_hold_frames,
             closing_softness_frames=closing_softness_frames,
             next_shape_start_frame=next_shape_start_frame,
+            logical_vowel_upper_limits=logical_vowel_upper_limits,
         )
         expanded_with_flags.extend(point_frames_with_flags)
         if protected_spec is not None:
@@ -1945,6 +2022,7 @@ def _build_existing_point_morph_frames_with_metadata(
     closing_hold_frames: int = 0,
     closing_softness_frames: int = 0,
     next_shape_start_frame: int | None = None,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> tuple[
     list[_MorphFrameWithFlags],
     AsymmetricTrapezoidSpec | None,
@@ -1962,12 +2040,14 @@ def _build_existing_point_morph_frames_with_metadata(
         point,
         source_event_index=source_event_index,
         observations=observations,
+        logical_vowel_upper_limits=logical_vowel_upper_limits,
     )
     if spec is None:
         effective_peak_value = _resolve_effective_peak_value(
             point,
             source_event_index=source_event_index,
             observations=observations,
+            logical_vowel_upper_limits=logical_vowel_upper_limits,
         )
         if effective_peak_value <= MORPH_FRAME_OPEN_EPSILON:
             return [], None, None
@@ -3250,19 +3330,39 @@ def _resolve_effective_peak_value(
     *,
     source_event_index: int | None = None,
     observations: Sequence[ObservationLike] | None = None,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> float:
+    vowel_limit = _logical_vowel_limit(point.vowel, logical_vowel_upper_limits)
+    if vowel_limit is not None and vowel_limit <= 0.0:
+        return 0.0
     point_peak_value = _point_peak_value(point)
     if point_peak_value > MORPH_FRAME_OPEN_EPSILON:
-        return point_peak_value
+        return _cap_value_for_logical_vowel_limit(
+            point_peak_value,
+            point.vowel,
+            logical_vowel_upper_limits,
+        )
     contract = _resolve_observation_shape_contract(
         _observation_for_source_event_index(observations, source_event_index)
     )
     if contract.is_cross_vowel_transition_candidate:
-        return CONTINUITY_FLOOR_MORPH_VALUE
+        return _cap_value_for_logical_vowel_limit(
+            CONTINUITY_FLOOR_MORPH_VALUE,
+            point.vowel,
+            logical_vowel_upper_limits,
+        )
     if contract.is_cross_vowel_zero_run_floor_candidate:
-        return CONTINUITY_FLOOR_MORPH_VALUE
+        return _cap_value_for_logical_vowel_limit(
+            CONTINUITY_FLOOR_MORPH_VALUE,
+            point.vowel,
+            logical_vowel_upper_limits,
+        )
     if contract.is_same_vowel_burst_candidate:
-        return SAME_VOWEL_BURST_FLOOR_MORPH_VALUE
+        return _cap_value_for_logical_vowel_limit(
+            SAME_VOWEL_BURST_FLOOR_MORPH_VALUE,
+            point.vowel,
+            logical_vowel_upper_limits,
+        )
     return 0.0
 
 
@@ -3276,6 +3376,7 @@ def _resolve_peak_end_value_from_observation(
     *,
     source_event_index: int | None = None,
     observations: Sequence[ObservationLike] | None = None,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> float:
     observation = _observation_for_source_event_index(observations, source_event_index)
     return resolve_close_peak_value(
@@ -3283,6 +3384,14 @@ def _resolve_peak_end_value_from_observation(
         peak_end_frame=spec.peak_end_frame,
         opening_peak=spec.peak_value,
         frame_rate=VMD_FPS,
+        upper_limit=(
+            None
+            if logical_vowel_upper_limits is None
+            else _logical_vowel_limit(
+                getattr(spec, "vowel", ""),
+                logical_vowel_upper_limits,
+            )
+        ),
     ).value
 
 
@@ -3291,11 +3400,13 @@ def _build_adjusted_trapezoid_spec(
     *,
     source_event_index: int | None = None,
     observations: Sequence[ObservationLike] | None = None,
+    logical_vowel_upper_limits: Mapping[str, float] | None = None,
 ) -> AsymmetricTrapezoidSpec | None:
     effective_peak_value = _resolve_effective_peak_value(
         point,
         source_event_index=source_event_index,
         observations=observations,
+        logical_vowel_upper_limits=logical_vowel_upper_limits,
     )
     if effective_peak_value <= MORPH_FRAME_OPEN_EPSILON:
         return None
@@ -3312,6 +3423,7 @@ def _build_adjusted_trapezoid_spec(
         spec,
         source_event_index=source_event_index,
         observations=observations,
+        logical_vowel_upper_limits=logical_vowel_upper_limits,
     )
     return AsymmetricTrapezoidSpec(
         vowel=spec.vowel,
